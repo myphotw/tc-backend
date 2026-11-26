@@ -17,6 +17,7 @@ from app.common.models.file import CommonFile
 from app.common.models.file_service import CommonFileService
 from app.common.models.upload_job import UploadJob
 from app.common.repositories.file_service_repository import FileServiceRepository
+from app.common.repositories.upload_job_repository import UploadClaim
 from app.common.services.changes_service import ChangesService
 from app.astrojournal.models.observation_record import ObservationRecord
 from app.astrojournal.schemas.observation_record import ObservationRecordCreate
@@ -39,8 +40,12 @@ class AstroGalleryVisibilityTests(unittest.TestCase):
         self.incoming = self.storage.incoming_root / "restore.jpg"
         self.incoming.parent.mkdir(parents=True)
         self.incoming.write_bytes(b"local-test-asset")
+        original = self.storage.original_root / "existing.jpg"
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(self.incoming.read_bytes())
         self.file = CommonFile(file_id=hashlib.sha256(self.incoming.read_bytes()).hexdigest(),
-                               original_name="restore.jpg", deleted=False)
+                               original_name="restore.jpg", deleted=False,
+                               original_path=self.storage.to_relative_path(original))
         self.db.add(self.file)
         self.db.flush()
         self.record = self.add_record()
@@ -73,6 +78,7 @@ class AstroGalleryVisibilityTests(unittest.TestCase):
         self.db.commit()
         return PluginContext(db=self.db, storage_service=self.storage,
                              incoming_path=self.incoming, job=job,
+                             upload_claim=UploadClaim.from_job(job),
                              original_name="restore.jpg", extension=".jpg",
                              mime_type="image/jpeg", service_name="AstroJournal")
 

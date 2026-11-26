@@ -7,6 +7,7 @@ from app.common.repositories.history_repository import HistoryRepository
 from app.common.repositories.api_usage_repository import ApiUsageLimitExceeded
 from app.common.repositories.metadata_priority import MetadataPriority
 from app.common.repositories.metadata_repository import MetadataSource
+from app.common.repositories.upload_job_repository import UploadClaimLost
 from app.common.services.upload_validation import UploadValidationError
 from app.common.utils.perf import elapsed_ms, log_perf
 from worker.plugins.base import BasePlugin, PluginContext
@@ -70,6 +71,9 @@ class PluginManager:
                 )
                 context.log(f"PLUGIN_COMPLETE {plugin_name} v{plugin_version}")
                 context.notify_plugin_boundary()
+            except UploadClaimLost:
+                # Lost ownership is not a plugin failure and cannot write history.
+                raise
             except Exception as exc:
                 ms = elapsed_ms(started)
                 plugin_timings[plugin_name] = ms

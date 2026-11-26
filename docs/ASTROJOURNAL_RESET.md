@@ -13,10 +13,8 @@ astro_observation_records
 common_files (SHA-256 FileAsset)
           |
           +-- common_file_services: AstroJournal only
-          |       -> delete original / preview / thumb
-          |       -> delete common metadata and raw tags for the dead asset
-          |       -> soft-delete Vision jobs
-          |       -> remove Astro link and tombstone CommonFile
+          |       -> commit DB cleanup, CommonFile tombstone and asset paths to unlink
+          |       -> delete original / preview / thumb after commit
           |
           +-- AstroJournal + another service
                   -> delete Astro records and Astro link only
@@ -60,13 +58,20 @@ implemented, so `photo_object_count` is also zero.
 
 Any other confirmation returns `422`. Both endpoints use the existing Backend
 Bearer protection. Execute returns `409 ASTROJOURNAL_RESET_BLOCKED` while an
-AstroJournal upload or Astro-only Vision job is `PROCESSING`.
+AstroJournal upload, Astro-only Vision job or Plate Solve job is `PROCESSING`.
 
 PostgreSQL advisory and row locks serialize Reset against new AstroJournal
-upload creation. Physical media is deleted first through the existing
-contained-path cleanup service, then DB changes are staged in one transaction.
-Filesystem unlink and a DB commit cannot be fully atomic. On failure, ownership
-rows remain retryable; a later run treats already absent media as successful.
+upload creation. The Reset DB changes and the original/derivative and incoming
+cleanup requests commit in one transaction. Reset never unlinks files if that
+transaction fails. After commit it attempts cleanup inline, and the Plate Solve
+Worker retries outstanding requests, including after a restart. Missing files
+are safe to retry, and stale asset requests cannot delete a re-registered file.
+
+`reset_completed` reports the committed DB Reset. The existing
+`deleted_*_count` file counts report actual deletions in the request;
+`pending_file_cleanup_count` and `pending_incoming_cleanup_count` report
+remaining cleanup requests. A physical cleanup failure after commit does not
+undo the Reset and does not require a second Reset.
 
 ObservationRecords are hard-deleted in one bulk operation because Reset is a
 full semantic reinitialization, not a normal record DELETE. Reset preserves the
@@ -80,4 +85,5 @@ operation = UPDATE
 ```
 
 Clients receiving it must invalidate the complete local AstroJournal capture
-projection. No database migration is required.
+projection. Apply migrations `20261125_0012` and `20261125_0013` before running
+this version. Each refuses downgrade while its cleanup queue contains requests.

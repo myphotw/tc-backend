@@ -10,6 +10,7 @@ from typing import Iterator
 from sqlalchemy import func, or_, update
 from sqlalchemy.orm import Session
 
+from app.common.models.file import CommonFile
 from app.common.models.vision_job import CommonVisionJob
 from app.common.models.worker_status import CommonWorkerStatus
 
@@ -115,8 +116,10 @@ class VisionJobRepository:
         """WAITING 상태의 Vision Queue를 priority 내림차순으로 조회한다."""
         return (
             self.db.query(CommonVisionJob)
+            .join(CommonFile, CommonFile.id == CommonVisionJob.file_id)
             .filter(CommonVisionJob.status == VisionJobStatus.WAITING)
             .filter(CommonVisionJob.deleted.is_(False))
+            .filter(CommonFile.deleted.is_(False))
             .order_by(
                 CommonVisionJob.priority.desc(),
                 CommonVisionJob.requested_at.desc(),
@@ -135,6 +138,15 @@ class VisionJobRepository:
 
     def mark_processing(self, job: CommonVisionJob) -> CommonVisionJob | None:
         """WAITING/active row만 원자적으로 claim한다."""
+        # Same lock order as physical cleanup: CommonFile before VisionJob.
+        # A cleanup that wins leaves a tombstone; a claim that wins leaves a
+        # PROCESSING reference before releasing this lock.
+        asset = self.db.query(CommonFile.deleted).filter(
+            CommonFile.id == job.file_id,
+        ).with_for_update().one_or_none()
+        if asset is None or asset.deleted:
+            self.db.rollback()
+            return None
         result = self.db.execute(
             update(CommonVisionJob)
             .where(CommonVisionJob.id == job.id)

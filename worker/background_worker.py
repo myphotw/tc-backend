@@ -5,12 +5,15 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextlib import nullcontext
 
 from sqlalchemy.orm import Session
 
 from app.common.database import SessionLocal, initialize_database
 from app.common.models.upload_job import UploadJob
-from app.common.repositories.upload_job_repository import UploadJobRepository
+from app.common.repositories.upload_job_repository import (
+    UploadClaim, UploadClaimLost, UploadJobRepository,
+)
 from app.common.repositories.vision_job_repository import (
     VisionJobRepository,
     VisionJobStatus,
@@ -23,6 +26,7 @@ from app.common.services.upload_metadata import decode_upload_metadata
 from app.common.utils.perf import Stopwatch, log_perf
 from worker.plugins.base import PluginContext
 from worker.plugins.plugin_manager import PluginManager
+from worker.upload_lease import UploadLeaseHeartbeat, resolve_no_progress_seconds
 from worker.worker_id import resolve_stale_seconds, resolve_upload_worker_id
 from worker.worker_monitor import WorkerMonitor
 from worker.shutdown import WorkerShutdown
@@ -69,7 +73,7 @@ def _run_worker(poll_interval: int, stopping: WorkerShutdown) -> None:
             claimed = False
             try:
                 claimed = process_next_job(
-                    worker_id=worker_id, monitor=monitor, shutdown=stopping
+                    worker_id=worker_id, monitor=monitor, shutdown=stopping, stale_seconds=stale_seconds,
                 )
             except Exception:
                 logger.exception(
@@ -101,6 +105,7 @@ def process_next_job(
     monitor: WorkerMonitor | None = None,
     db: Session | None = None,
     shutdown: WorkerShutdown | None = None,
+    stale_seconds: int | None = None,
 ) -> bool:
     """
     다음 WAITING UploadJob을 claim 후 처리한다.
@@ -119,53 +124,64 @@ def process_next_job(
             return False
         repository = UploadJobRepository(claim_db)
         job = repository.claim_next_waiting_job(resolved_worker_id)
-        job_id = job.job_id if job is not None else None
+        claim = UploadClaim.from_job(job) if job is not None else None
     finally:
         if owned_claim_db:
             claim_db.close()
 
-    if job_id is None:
+    if claim is None:
         return False
-
-    if monitor is not None:
-        monitor.maybe_heartbeat(current_job_id=job_id, force=True)
+    job_id = claim.job_id
 
     # --- processing transaction (separate session) ---
     process_db = SessionLocal()
     try:
-        repository = UploadJobRepository(process_db)
-        job = repository.get(job_id)
-        if job is None or job.status != "PROCESSING":
-            logger.warning(
-                "Claimed job missing or not PROCESSING job_id=%s status=%s",
-                job_id,
-                getattr(job, "status", None),
-            )
-            return True
-
+        repository = UploadJobRepository(process_db, claim=claim)
+        job = None
+        pending_logs: list[str] = []
         try:
-            process_upload_job(
-                process_db,
-                job,
-                worker_id=resolved_worker_id,
-                monitor=monitor,
+            lease = (
+                UploadLeaseHeartbeat(
+                    claim, SessionLocal,
+                    stale_seconds=stale_seconds if stale_seconds is not None else resolve_stale_seconds(),
+                    no_progress_seconds=resolve_no_progress_seconds(),
+                ) if process_db.get_bind().dialect.name == "postgresql" else None
             )
+            # Do not delay the lease loop on worker-status I/O. It also stays
+            # active while cooperative shutdown drains this claim.
+            with (lease if lease is not None else nullcontext()):
+                if monitor is not None:
+                    monitor.maybe_heartbeat(current_job_id=job_id, force=True)
+                job = repository.get(job_id)
+                if job is None or job.status != "PROCESSING" or job.retry_count != claim.generation:
+                    logger.warning("Upload claim is no longer current at processing start job_id=%s", job_id)
+                    return True
+                process_upload_job(
+                    process_db,
+                    job,
+                    claim=claim,
+                    pending_logs=pending_logs,
+                    worker_id=resolved_worker_id,
+                    monitor=monitor,
+                    lease=lease,
+                )
             if monitor is not None:
                 monitor.mark_processed()
+        except UploadClaimLost:
+            process_db.rollback()
+            logger.info("Upload claim lost: job_id=%s worker_id=%s", job_id, resolved_worker_id)
         except Exception as exc:
-            log_snapshot = job.processing_log
+            if job is None:
+                raise
             error_message = str(exc)
             logger.exception(
                 "Upload job failed: job_id=%s worker_id=%s",
-                job.job_id,
+                job_id,
                 resolved_worker_id,
             )
             process_db.rollback()
-            fresh = repository.get(job.job_id) or job
-            if log_snapshot:
-                fresh.processing_log = log_snapshot
-            repository.mark_failed(fresh, error_message=error_message)
-            if monitor is not None:
+            failed = repository.mark_failed(job, error_message=error_message, pending_logs=pending_logs)
+            if failed is not None and monitor is not None:
                 monitor.mark_failed()
     finally:
         process_db.close()
@@ -179,8 +195,11 @@ def process_upload_job(
     db: Session,
     job: UploadJob,
     *,
+    claim: UploadClaim,
+    pending_logs: list[str] | None = None,
     worker_id: str | None = None,
     monitor: WorkerMonitor | None = None,
+    lease: UploadLeaseHeartbeat | None = None,
 ) -> None:
     """
     업로드 작업을 처리한다.
@@ -189,8 +208,11 @@ def process_upload_job(
     """
     watch = Stopwatch()
     storage_service = StorageService()
-    repository = UploadJobRepository(db)
+    repository = UploadJobRepository(db, claim=claim)
     resolved_worker_id = worker_id or resolve_upload_worker_id()
+    repository.require_current_claim(job.job_id)
+    if lease is not None:
+        lease.record_progress()
 
     incoming_path = storage_service.resolve_storage_path(job.incoming_path)
     original_name = _extract_original_name(incoming_path.name, job.job_id)
@@ -199,9 +221,12 @@ def process_upload_job(
         filename=original_name,
         service_name=job.service_name or "MemoryKeeper",
     )
+    if lease is not None:
+        lease.record_progress()
     context = PluginContext(
         db=db,
         job=job,
+        upload_claim=claim,
         storage_service=storage_service,
         job_repository=repository,
         incoming_path=incoming_path,
@@ -216,27 +241,41 @@ def process_upload_job(
         service_name=job.service_name or "MemoryKeeper",
         worker_id=resolved_worker_id,
         worker_monitor=monitor,
+        on_upload_progress=lease.record_progress if lease is not None else None,
     )
-    context.log(f"SERVICE_NAME {context.service_name}")
+    with repository.guard_processing_logs(
+        pending_logs, check_progress=lease.check_progress if lease is not None else None,
+    ):
+        context.log(f"SERVICE_NAME {context.service_name}")
+        watch.start("plugins")
+        PluginManager.load_plugins(worker_scope="upload").run(context)
+        plugins_ms = watch.stop("plugins")
 
-    watch.start("plugins")
-    PluginManager.load_plugins(worker_scope="upload").run(context)
-    plugins_ms = watch.stop("plugins")
+        if context.common_file is None:
+            raise RuntimeError("Plugin pipeline completed without common_file")
 
-    if context.common_file is None:
-        raise RuntimeError("Plugin pipeline completed without common_file")
+        queue_ms = 0.0
+        if not context.stop_pipeline:
+            watch.start("vision_queue")
+            _enqueue_vision_job(db, context)
+            queue_ms = watch.stop("vision_queue")
 
-    queue_ms = 0.0
-    if not context.stop_pipeline:
-        watch.start("vision_queue")
-        _enqueue_vision_job(db, context)
-        queue_ms = watch.stop("vision_queue")
+        if lease is not None:
+            lease.check_progress()
 
-    completed = repository.mark_completed(job, file_id=context.common_file.file_id)
-    if completed is None:
-        raise RuntimeError(
-            f"Upload job completed by another worker or invalid state: {job.job_id}"
+        completed = repository.mark_completed(
+            job, file_id=context.common_file.file_id,
+            awaiting_astro_observation=context.astro_reused_upload,
         )
+        if completed is None:
+            raise UploadClaimLost(f"Upload claim is no longer current: job_id={claim.job_id}")
+    if context.service_name == "AstroJournal":
+        try:
+            storage_service.delete_incoming(job.incoming_path)
+        except (OSError, ValueError):
+            # Publication and completion already committed. Leave incoming
+            # for later housekeeping rather than failing a completed upload.
+            logger.exception("Completed AstroJournal upload incoming cleanup failed job_id=%s", job.job_id)
     log_perf(
         "upload_worker_job",
         pipeline="UPLOAD",

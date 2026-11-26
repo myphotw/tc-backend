@@ -50,7 +50,9 @@ base
   -> 20260925_0008 (MemoryKeeper YEAR-only capture-date expand)
   -> 20261012_0009 (Astro Gallery general information)
   -> 20261021_0010 (Astro catalog favorites)
-  -> 20261028_0011 (Equipment capture capability JSONB, head)
+  -> 20261028_0011 (Equipment capture capability JSONB)
+  -> 20261125_0012 (AstroJournal durable file cleanup requests)
+  -> 20261125_0013 (AstroJournal Reset incoming cleanup requests, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -258,8 +260,13 @@ Revision `20261028_0011` additively introduces nullable JSONB
 backfill or rewrite of existing Equipment rows. The normalized AZ/EQ exposure
 tables remain in place for older clients. Generalized capability updates remain
 part of the Equipment aggregate revision and existing `Equipment` change feed;
-no independent capability resource or migration-owned table is introduced. The
-revision graph remains single-head at `20261028_0011`.
+no independent capability resource or migration-owned table is introduced.
+
+Revision `20261125_0012` adds the AstroJournal file cleanup request table.
+Downgrade refuses to drop the table while it contains requests. The revision
+graph remains single-head at `20261125_0013`, which adds the queue for incoming
+files whose UploadJob was removed by AstroJournal Reset. That queue must also be
+empty before downgrading through its revision.
 
 - The capture-date nullable expand migration deliberately contains no
   dual-write, backfill, read-path switch, constraint, or index work. Those

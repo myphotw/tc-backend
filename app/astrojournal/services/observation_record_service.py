@@ -17,6 +17,9 @@ from app.astrojournal.repositories.observation_record_repository import (
 from app.astrojournal.services.file_cleanup_service import (
     AstroJournalFileCleanupService,
     FileCleanupResult,
+    FileCleanupStatus,
+    cancel_astro_file_cleanup,
+    lock_common_file,
 )
 from app.astrojournal.services.reset_guard import acquire_astrojournal_reset_lock
 from app.astrojournal.services.plate_solve_queue_service import PlateSolveQueueService
@@ -33,6 +36,7 @@ from app.common.repositories.change_event_repository import (
     ChangeOperation,
 )
 from app.common.repositories.file_service_repository import FileServiceRepository
+from app.common.repositories.upload_job_repository import UploadJobRepository
 
 logger = logging.getLogger(__name__)
 
@@ -63,20 +67,23 @@ class ObservationRecordService:
         if client_record_id is not None:
             existing = self.repository.get_by_client_record_id(client_record_id)
             if existing is not None:
-                self.plate_solve_queue.enqueue(
-                    common_file_id=existing.file_id,
-                    observation_record_id=existing.id,
-                )
+                lock_common_file(self.db, existing.file_id)
+                self.db.refresh(existing)
+                if existing.deleted_at is None:
+                    self.plate_solve_queue.enqueue(
+                        common_file_id=existing.file_id,
+                        observation_record_id=existing.id,
+                    )
                 return existing
 
-        self._require_file(payload.file_id)
+        common_file = self._require_file(payload.file_id)
         if payload.representative and not payload.catalog_object_id:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="representative requires catalog_object_id",
             )
 
-        values = payload.model_dump(exclude={"client_record_id"})
+        values = payload.model_dump(exclude={"client_record_id", "upload_job_id"})
         self._prepare_created_equipment(values)
 
         _, link_created = FileServiceRepository(self.db).ensure_link(
@@ -99,12 +106,22 @@ class ObservationRecordService:
             if link_created:
                 AstroGalleryVisibilityService(self.db).notify_for_files([payload.file_id])
             self.repository.create(record, commit=False)
+            cancel_astro_file_cleanup(self.db, record.file_id)
             plate_solve_job, _ = self.plate_solve_queue.enqueue(
                 common_file_id=record.file_id,
                 observation_record_id=record.id,
                 commit=False,
             )
             record.plate_solve_status = plate_solve_job.status
+            if payload.upload_job_id is not None and not UploadJobRepository(
+                self.db,
+            ).consume_pending_astro_observation(
+                file_sha=common_file.file_id, upload_job_id=str(payload.upload_job_id),
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="upload_job_id must identify a completed AstroJournal upload for this file",
+                )
             for demoted in demoted_records:
                 self._append_change(demoted, ChangeOperation.UPDATE)
             self._append_change(record, ChangeOperation.CREATE)
@@ -125,6 +142,9 @@ class ObservationRecordService:
                         "catalog_object_id": payload.catalog_object_id,
                     },
                 )
+            raise
+        except Exception:
+            self.db.rollback()
             raise
 
     def get(self, record_id: str) -> ObservationRecord:
@@ -224,32 +244,40 @@ class ObservationRecordService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Record not found")
         if record.service_name != self.SERVICE_NAME:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Record not found")
-        if record.deleted_at is None:
-            try:
-                self.repository.soft_delete(record, commit=False)
-                self.plate_solve_queue.fail_waiting_if_file_unreferenced(
-                    common_file_id=record.file_id,
-                    commit=False,
-                )
-                self._append_change(record, ChangeOperation.DELETE, tombstone=True)
-                self.db.commit()
-                self.db.refresh(record)
-            except Exception:
-                self.db.rollback()
-                raise
-
-        # Cleanup is intentionally a second transaction. A storage or dependent
-        # data failure must never roll back the user's record deletion/tombstone.
+        lock_common_file(self.db, record.file_id)
+        # Another delete can have committed while this request waited.
+        self.db.refresh(record)
+        file_id = record.file_id
+        if record.deleted_at is not None:
+            # Never revive cleanup for a new registration by replaying an old DELETE.
+            self.db.rollback()
+            self.last_cleanup_result = FileCleanupResult(file_id, FileCleanupStatus.NOT_PENDING_PLATE_SOLVE_CLEANUP)
+            return record
         try:
-            acquire_astrojournal_reset_lock(self.db, exclusive=False)
-            self.last_cleanup_result = self.cleanup_service.cleanup_if_unreferenced(
-                file_id=record.file_id
+            self.repository.soft_delete(record, commit=False)
+            last_observation = self.plate_solve_queue.on_observation_deleted(
+                common_file_id=file_id, observation_record_id=record.id,
             )
+            token = self.cleanup_service.schedule_file_cleanup(file_id=file_id) if last_observation else None
+            self._append_change(record, ChangeOperation.DELETE, tombstone=True)
+            self.db.commit()
+            self.db.refresh(record)
+        except Exception:
+            self.db.rollback()
+            raise
+
+        if token is None:
+            self.last_cleanup_result = FileCleanupResult(file_id, FileCleanupStatus.PRESERVED_ACTIVE_RECORD)
+            return record
+        # The request is durable even if this process exits before cleanup.
+        self.last_cleanup_result = None
+        try:
+            self.last_cleanup_result = self.cleanup_service.process_cleanup_request(file_id=file_id, token=token)
             logger.info(
                 "AstroJournal delete cleanup result: record_id=%s common_file_id=%s status=%s",
                 record.id,
                 record.file_id,
-                self.last_cleanup_result.status,
+                self.last_cleanup_result.status if self.last_cleanup_result is not None else "CANCELLED",
             )
         except Exception:
             self.db.rollback()
@@ -292,7 +320,7 @@ class ObservationRecordService:
         )
 
     def _require_file(self, file_id: int) -> CommonFile:
-        file = self.db.get(CommonFile, file_id)
+        file = lock_common_file(self.db, file_id)
         if file is None or file.deleted:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File not found")
         return file

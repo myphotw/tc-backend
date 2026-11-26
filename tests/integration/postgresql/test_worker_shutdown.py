@@ -34,9 +34,9 @@ def test_upload_shutdown_commits_claimed_job_and_releases_sessions(postgresql_en
                          status="WAITING", incoming_path="incoming/test.jpg"))
         db.commit()
 
-    def process(db, job, **kwargs):
+    def process(db, job, *, claim, **kwargs):
         stopping.request()
-        UploadJobRepository(db).mark_completed(job, file_id="a" * 64)
+        UploadJobRepository(db, claim=claim).mark_completed(job, file_id="a" * 64)
 
     with patch.object(background_worker, "SessionLocal", factory), patch.object(
         background_worker, "process_upload_job", side_effect=process

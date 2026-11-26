@@ -6,6 +6,8 @@ import mimetypes
 import time
 
 from app.astrojournal.services.gallery_visibility_service import AstroGalleryVisibilityService
+from app.astrojournal.services.file_cleanup_service import cancel_astro_file_cleanup
+from app.astrojournal.services.reset_guard import acquire_astrojournal_reset_lock
 
 from sqlalchemy.exc import IntegrityError
 
@@ -14,6 +16,7 @@ from app.common.models.file_metadata import CommonFileMetadata
 from app.common.models.file_service import CommonFileService
 from app.common.models.upload_job import UploadSourceType
 from app.common.repositories.file_service_repository import FileServiceRepository
+from app.common.repositories.upload_job_repository import UploadJobRepository
 from app.common.services.storage import StorageRuleEngine
 from app.common.services.upload_validation import (
     UploadFailureCode,
@@ -47,7 +50,23 @@ class StoragePlugin(BasePlugin):
         total_started = time.perf_counter()
         move_timings: dict[str, float] = {}
 
+        astro_upload = context.service_name == "AstroJournal"
+        if astro_upload:
+            acquire_astrojournal_reset_lock(context.db, exclusive=False)
         self._acquire_file_storage_lock(context)
+        storage_options = {}
+        if astro_upload:
+            repository = UploadJobRepository(context.db, claim=context.upload_claim)
+            job_id = context.job.job_id
+            repository.require_current_claim(job_id)
+
+            def fence_publication() -> None:
+                # Leave the job row available to the heartbeat during the copy.
+                if context.on_upload_progress is not None:
+                    context.on_upload_progress()
+                repository.require_current_claim(job_id, lock=True)
+
+            storage_options = dict(preserve_incoming=True, before_publish=fence_publication)
 
         started = time.perf_counter()
         relative_dir = StorageRuleEngine().build_path(context)
@@ -66,6 +85,7 @@ class StoragePlugin(BasePlugin):
             relative_dir=relative_dir,
             destination_root=destination_root,
             timings=move_timings,
+            **storage_options,
         )
         context.storage_path = context.original_path
         context.log("MOVE_STORAGE_COMPLETE")
@@ -151,24 +171,37 @@ class StoragePlugin(BasePlugin):
         context.db.add(common_file)
         insert_ms = 0.0
         commit_ms = 0.0
+        inserted = False
         try:
             previous = context.db.expire_on_commit
             context.db.expire_on_commit = False
             try:
                 context.db.flush()
+                inserted = True
                 insert_ms = elapsed_ms(started)
                 started_commit = time.perf_counter()
-                context.db.commit()
+                if astro_upload:
+                    # Publish the file, its AstroJournal link and this Job's hold together.
+                    link_created = self._ensure_service_link_and_projection(
+                        context, common_file, load_existing_metadata=False, stage_astro_hold=True,
+                    )
+                else:
+                    context.db.commit()
                 commit_ms = elapsed_ms(started_commit)
             finally:
                 context.db.expire_on_commit = previous
         except IntegrityError:
             context.db.rollback()
-            existing = (
-                context.db.query(CommonFile)
-                .filter(CommonFile.file_id == context.file_id)
-                .first()
-            )
+            if astro_upload and inserted:
+                raise
+            existing_query = context.db.query(CommonFile).filter(CommonFile.file_id == context.file_id)
+            if astro_upload:
+                # Rollback released the original locks. Protect the winner in
+                # the same order as HashPlugin before publishing its service link.
+                acquire_astrojournal_reset_lock(context.db, exclusive=False)
+                self._acquire_file_storage_lock(context)
+                existing_query = existing_query.populate_existing().with_for_update()
+            existing = existing_query.first()
             if existing is None:
                 raise
             existing_original = (
@@ -176,8 +209,19 @@ class StoragePlugin(BasePlugin):
                 if existing.original_path
                 else None
             )
+            if astro_upload:
+                if existing.deleted or existing_original is None or not existing_original.is_file():
+                    file_row_id = existing.id
+                    context.db.rollback()
+                    raise FileNotFoundError(f"AstroJournal reuse source is missing: common_file_id={file_row_id}")
+                if not context.storage_service.original_matches_upload(
+                    existing_original, file_id=context.file_id, file_size=context.incoming_path.stat().st_size,
+                ):
+                    context.db.rollback()
+                    raise IOError("AstroJournal reuse source does not match the incoming upload")
+                fence_publication()
             if (
-                existing_original is not None
+                not astro_upload and existing_original is not None
                 and existing_original.resolve(strict=False)
                 != context.original_path.resolve(strict=False)
             ):
@@ -194,6 +238,7 @@ class StoragePlugin(BasePlugin):
                 context,
                 existing,
                 load_existing_metadata=True,
+                stage_astro_hold=astro_upload,
             )
             context.stop_pipeline = True
             context.log("DUPLICATE_FOUND")
@@ -222,11 +267,12 @@ class StoragePlugin(BasePlugin):
 
         context.common_file = common_file
         context.log("COMMON_FILE_CREATED")
-        link_created = self._ensure_service_link_and_projection(
-            context,
-            common_file,
-            load_existing_metadata=False,
-        )
+        if not astro_upload:
+            link_created = self._ensure_service_link_and_projection(
+                context,
+                common_file,
+                load_existing_metadata=False,
+            )
         context.log("LINK_CREATED" if link_created else "LINK_EXISTS")
         log_perf(
             "storage_plugin",
@@ -247,6 +293,7 @@ class StoragePlugin(BasePlugin):
         *,
         load_existing_metadata: bool,
         allow_existing_mobile_link: bool = False,
+        stage_astro_hold: bool = False,
     ) -> bool:
         service_name = context.service_name or "MemoryKeeper"
         try:
@@ -281,6 +328,12 @@ class StoragePlugin(BasePlugin):
                 service_name == "AstroJournal" and link_created
             ):
                 AstroGalleryVisibilityService(context.db).notify_for_files([common_file.id])
+            if service_name == "AstroJournal" and (context.restore_deleted_common_file or stage_astro_hold):
+                UploadJobRepository(context.db, claim=context.upload_claim).stage_astro_storage_hold(
+                    context.job, file_sha=common_file.file_id, restored=context.restore_deleted_common_file,
+                )
+                if context.restore_deleted_common_file:
+                    cancel_astro_file_cleanup(context.db, common_file.id)
             context.db.commit()
         except Exception:
             context.db.rollback()

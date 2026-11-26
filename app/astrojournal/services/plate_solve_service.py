@@ -16,6 +16,7 @@ from app.common.services.api_clients.base_client import (
 )
 from app.astrojournal.services.reset_guard import acquire_astrojournal_reset_lock
 from app.astrojournal.services.plate_solve_queue_service import PlateSolveQueueService
+from app.astrojournal.services.file_cleanup_service import lock_common_file
 
 
 class PlateSolveService:
@@ -23,7 +24,7 @@ class PlateSolveService:
         self.db = db
 
     def submit(self, *, common_file_id: int) -> dict[str, object]:
-        common_file = self._get_astro_file(common_file_id)
+        common_file = self._get_astro_file(common_file_id, for_update=True)
         queue = PlateSolveQueueService(self.db)
         queued = queue.get_for_file(common_file.id)
         if queued is not None:
@@ -95,15 +96,17 @@ class PlateSolveService:
         queue = PlateSolveQueueService(self.db)
         return queue.response(queue.retry(job_id))
 
-    def _get_astro_file(self, common_file_id: int) -> CommonFile:
+    def _get_astro_file(self, common_file_id: int, *, for_update: bool = False) -> CommonFile:
         acquire_astrojournal_reset_lock(self.db, exclusive=False)
         common_file = (
-            self.db.query(CommonFile)
-            .filter(CommonFile.id == common_file_id)
-            .filter(CommonFile.deleted.is_(False))
-            .first()
+            lock_common_file(self.db, common_file_id)
+            if for_update else (
+                self.db.query(CommonFile)
+                .filter(CommonFile.id == common_file_id, CommonFile.deleted.is_(False))
+                .first()
+            )
         )
-        if common_file is None or FileServiceRepository(self.db).get(
+        if common_file is None or common_file.deleted or FileServiceRepository(self.db).get(
             file_id=common_file_id,
             service_name="AstroJournal",
         ) is None:

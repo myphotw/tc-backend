@@ -89,12 +89,14 @@ class ApiUsageRepository:
         units: int = 1,
         year: int | None = None,
         month: int | None = None,
+        commit: bool = True,
     ) -> bool:
         """Atomically reserve units before an external provider call.
 
         The conditional UPDATE is the concurrency boundary. Multiple workers
         may observe remaining quota, but only reservations whose resulting
         ``used_unit`` is within the effective limit can commit.
+        With ``commit=False``, the caller must commit or roll back before I/O.
         """
         if units < 1:
             raise ValueError("units must be at least 1")
@@ -150,7 +152,8 @@ class ApiUsageRepository:
         )
         result = self.db.execute(reserve)
         reserved = result.rowcount == 1
-        self.db.commit()
+        if commit:
+            self.db.commit()
         return reserved
 
     def get_usage(

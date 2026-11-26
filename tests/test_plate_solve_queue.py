@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.client import RemoteDisconnected
 from pathlib import Path
 import tempfile
@@ -90,6 +90,34 @@ class PlateSolveQueueTests(unittest.TestCase):
         self.assertNotEqual(first.id, second.id)
         self.assertEqual(jobs[0].status, PlateSolveJobStatus.WAITING)
         self.assertEqual(first.plate_solve_status, PlateSolveJobStatus.WAITING)
+
+    def test_claim_skips_legacy_orphans_but_keeps_active_standalone(self) -> None:
+        queue = PlateSolveQueueService(self.db)
+        for index, (reason, status) in enumerate(
+            (reason, status)
+            for reason in ("deleted_file", "missing_link", "deleted_observation")
+            for status in ("WAITING", "PROCESSING")
+        ):
+            file = self._file(f"{index:08x}" + "a" * 56)
+            record = self._record(file)
+            job = queue.get_for_file(file.id)
+            job.status = status
+            if status == "PROCESSING":
+                job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            if reason == "deleted_file":
+                file.deleted = True
+            elif reason == "missing_link":
+                self.db.query(CommonFileService).filter_by(file_id=file.id).delete()
+            else:
+                record.deleted_at = datetime.now(timezone.utc)
+            self.assertIsNone(job.last_error)
+            self.db.commit()
+
+        standalone, _ = queue.enqueue(
+            common_file_id=self._file("b" * 64).id, observation_record_id=None,
+        )
+        self.assertEqual(queue.claim_next(worker_id="new", lease_seconds=60).id, standalone.id)
+        self.assertIsNone(queue.claim_next(worker_id="new", lease_seconds=60))
 
     def test_post_reuses_existing_queue_job_without_provider_submit(self) -> None:
         common_file = self._file()

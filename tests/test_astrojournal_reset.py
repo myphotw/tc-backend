@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from PIL import Image
@@ -12,13 +13,12 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
+from app.astrojournal.models.file_cleanup_request import AstroFileCleanupRequest
+from app.astrojournal.models.incoming_cleanup_request import AstroIncomingCleanupRequest
 from app.astrojournal.models.observation_record import ObservationRecord
 from app.astrojournal.routers.reset import execute_astrojournal_reset
 from app.astrojournal.schemas.reset import AstroJournalResetExecuteRequest
-from app.astrojournal.services.file_cleanup_service import (
-    AstroJournalFileCleanupService,
-    ResetAssetCleanupResult,
-)
+from app.astrojournal.services.file_cleanup_service import AstroJournalFileCleanupService
 from app.astrojournal.services.plate_solve_service import PlateSolveService
 from app.astrojournal.services.reset_service import AstroJournalResetService
 from app.common.database import Base
@@ -29,17 +29,19 @@ from app.common.models.file_service import CommonFileService
 from app.common.models.file_tag import CommonFileTag
 from app.common.models.upload_job import UploadJob
 from app.common.models.vision_job import CommonVisionJob
-from app.common.repositories.upload_job_repository import UploadJobStatus
+from app.common.repositories.upload_job_repository import UploadClaim, UploadJobStatus
 from app.common.repositories.vision_job_repository import VisionJobStatus
 from app.common.services.api_clients.base_client import ApiClientError
 from app.common.services.storage_service import StorageService
 from app.main import app
 from app.memorykeeper.models.file_state import MemoryKeeperFileState
 from app.memorykeeper.models.photo import Photo
+from worker import plate_solve_worker
 from worker.plugins.base import PluginContext
 from worker.plugins.hash_plugin import HashPlugin
 from worker.plugins.preview_plugin import PreviewPlugin
 from worker.plugins.storage_plugin import StoragePlugin
+from worker.shutdown import WorkerShutdown
 
 
 class LocalStorageService(StorageService):
@@ -65,17 +67,6 @@ class LocalStorageService(StorageService):
     @property
     def thumb_root(self) -> Path:
         return self.root / "thumb"
-
-
-class FailingResetCleanup(AstroJournalFileCleanupService):
-    def delete_reset_assets(
-        self,
-        common_files: list[CommonFile],
-    ) -> ResetAssetCleanupResult:
-        return ResetAssetCleanupResult(
-            succeeded=False,
-            failed_file_id=common_files[0].id if common_files else None,
-        )
 
 
 class AstroJournalResetTests(unittest.TestCase):
@@ -301,6 +292,11 @@ class AstroJournalResetTests(unittest.TestCase):
         self.assertEqual(result.tombstoned_common_file_count, 1)
         self.assertEqual(result.preserved_shared_file_count, 1)
         self.assertEqual(result.deleted_upload_job_count, 1)
+        self.assertEqual(result.deleted_original_count, 1)
+        self.assertEqual(result.deleted_preview_count, 1)
+        self.assertEqual(result.deleted_thumbnail_count, 1)
+        self.assertEqual(result.pending_file_cleanup_count, 0)
+        self.assertEqual(result.pending_incoming_cleanup_count, 0)
         self.assertTrue(all(not path.exists() for path in astro_paths.values()))
         self.assertTrue(all(path.exists() for path in shared_paths.values()))
         self.assertTrue(all(path.exists() for path in memorykeeper_paths.values()))
@@ -406,27 +402,28 @@ class AstroJournalResetTests(unittest.TestCase):
         self.assertEqual(vision_error.exception.status_code, 409)
         self.assertTrue(all(path.exists() for path in paths.values()))
 
-    def test_cleanup_failure_rolls_back_database_state(self) -> None:
+    def test_reset_commit_failure_preserves_files_and_rolls_back_requests(self) -> None:
         common_file, paths = self._create_file("AstroJournal")
         job = self._add_upload(
             "AstroJournal",
             UploadJobStatus.FAILED,
             "failed-cleanup",
         )
-        cleanup = FailingResetCleanup(
-            self.session,
-            storage_service=self.storage,
-        )
-        service = AstroJournalResetService(
-            self.session,
-            cleanup_service=cleanup,
-            storage_service=self.storage,
-        )
+        incoming = self.storage.resolve_storage_path(job.incoming_path)
 
-        with self.assertRaises(HTTPException) as error:
-            service.execute()
+        def fail_commit(db):
+            self.assertEqual(db.query(AstroFileCleanupRequest).count(), 1)
+            self.assertEqual(db.query(AstroIncomingCleanupRequest).count(), 1)
+            self.assertTrue(all(path.exists() for path in paths.values()))
+            self.assertTrue(incoming.is_file())
+            raise RuntimeError("failed Reset commit")
 
-        self.assertEqual(error.exception.status_code, 500)
+        event.listen(self.session, "before_commit", fail_commit)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "failed Reset commit"):
+                self._service().execute()
+        finally:
+            event.remove(self.session, "before_commit", fail_commit)
         self.assertEqual(self.session.query(ObservationRecord).count(), 1)
         self.assertEqual(
             self.session.query(CommonFileService)
@@ -436,16 +433,107 @@ class AstroJournalResetTests(unittest.TestCase):
         )
         self.assertIsNotNone(self.session.get(UploadJob, job.id))
         self.assertTrue(all(path.exists() for path in paths.values()))
+        self.assertTrue(incoming.is_file())
+        self.assertEqual(self.session.query(CommonChangeEvent).count(), 0)
+        self.assertEqual(self.session.query(AstroFileCleanupRequest).count(), 0)
+        self.assertEqual(self.session.query(AstroIncomingCleanupRequest).count(), 0)
 
+    def test_committed_reset_retries_failed_original_and_incoming_cleanup(self) -> None:
+        _, paths = self._create_file("AstroJournal")
+        job = self._add_upload("AstroJournal", UploadJobStatus.FAILED, "deferred-cleanup")
+        incoming = self.storage.resolve_storage_path(job.incoming_path)
+        service = self._service()
+        with patch.object(self.storage, "delete_common_file_assets", side_effect=OSError("media unavailable")), patch.object(
+            self.storage, "delete_incoming_asset", side_effect=OSError("incoming unavailable"),
+        ):
+            result = service.execute()
+        self.assertTrue(result.reset_completed)
+        self.assertEqual((result.pending_file_cleanup_count, result.pending_incoming_cleanup_count), (1, 1))
+        self.assertEqual(result.deleted_original_count, 0)
+        self.assertEqual(self.session.query(ObservationRecord).count(), 0)
+        self.assertEqual(self.session.query(UploadJob).count(), 0)
+        self.assertTrue(all(path.exists() for path in paths.values()))
+        self.assertTrue(incoming.is_file())
+        self.assertEqual(self.session.query(AstroFileCleanupRequest).one().last_error, "ASSET_DELETE_FAILED")
+        self.assertEqual(self.session.query(AstroIncomingCleanupRequest).one().last_error, "FAILED")
+        self._restart_cleanup_sweep()
+        self.assertFalse(any(path.exists() for path in paths.values()))
+        self.assertFalse(incoming.exists())
+
+    def test_restart_after_reset_commit_processes_both_requests(self) -> None:
+        class Interrupted(BaseException):
+            pass
+
+        file, paths = self._create_file("AstroJournal")
+        job = self._add_upload("AstroJournal", UploadJobStatus.WAITING, "interrupted-reset")
+        incoming = self.storage.resolve_storage_path(job.incoming_path)
+        service = self._service()
+        with patch.object(service, "_finish_committed_cleanup", side_effect=Interrupted):
+            with self.assertRaises(Interrupted):
+                service.execute()
+        with self.Session() as db:
+            self.assertTrue(db.get(CommonFile, file.id).deleted)
+            self.assertEqual(db.query(UploadJob).count(), 0)
+            self.assertTrue(db.query(AstroFileCleanupRequest).one().ready)
+            self.assertEqual(db.query(AstroIncomingCleanupRequest).count(), 1)
+        self.assertTrue(all(path.exists() for path in paths.values()))
+        self.assertTrue(incoming.is_file())
+        self._restart_cleanup_sweep()
+        self._restart_cleanup_sweep()
+        self.assertFalse(any(path.exists() for path in paths.values()))
+        self.assertFalse(incoming.exists())
+
+    def test_reset_only_incoming_is_durable_without_a_common_file(self) -> None:
+        astro = self._add_upload("AstroJournal", UploadJobStatus.WAITING, "incoming-only")
+        incoming = self.storage.resolve_storage_path(astro.incoming_path)
+        with patch.object(self.storage, "delete_incoming_asset", side_effect=OSError("incoming unavailable")):
+            result = self._service().execute()
+        self.assertTrue(result.reset_completed)
+        self.assertEqual(result.pending_incoming_cleanup_count, 1)
+        self.assertEqual(self.session.query(CommonFile).count(), 0)
+        self.assertEqual(self.session.query(UploadJob).count(), 0)
+        self.assertTrue(incoming.is_file())
+        self._restart_cleanup_sweep()
+        self.assertFalse(incoming.exists())
+
+    def test_reset_does_not_unlink_an_incoming_path_still_owned_by_another_job(self) -> None:
+        astro = self._add_upload("AstroJournal", UploadJobStatus.WAITING, "old-owner")
+        other = self._add_upload("MemoryKeeper", UploadJobStatus.WAITING, "live-owner")
+        incoming = self.storage.resolve_storage_path(astro.incoming_path)
+        other.incoming_path = astro.incoming_path
+        self.session.commit()
+
+        result = self._service().execute()
+
+        self.assertTrue(result.reset_completed)
+        self.assertEqual(result.deleted_upload_job_count, 1)
+        self.assertEqual(result.pending_incoming_cleanup_count, 0)
+        self.assertTrue(incoming.is_file())
+        self.assertEqual(self.session.query(UploadJob).one().service_name, "MemoryKeeper")
+
+    def _restart_cleanup_sweep(self) -> None:
+        with patch.object(plate_solve_worker, "AstroJournalFileCleanupService", side_effect=lambda db: (
+            AstroJournalFileCleanupService(db, storage_service=self.storage)
+        )):
+            plate_solve_worker._retry_pending_cleanup(self.Session, after_file_id=0, shutdown=WorkerShutdown())
+            plate_solve_worker._retry_pending_reset_incoming(self.Session, after_job_id="", shutdown=WorkerShutdown())
+        self.assertEqual(self.session.query(AstroFileCleanupRequest).count(), 0)
+        self.assertEqual(self.session.query(AstroIncomingCleanupRequest).count(), 0)
     def test_reset_allows_byte_identical_asset_restore(self) -> None:
+        self._assert_reset_restore(defer_cleanup=False)
+
+    def test_old_reset_request_cannot_unlink_same_path_after_restoration(self) -> None:
+        self._assert_reset_restore(defer_cleanup=True)
+
+    def _assert_reset_restore(self, *, defer_cleanup: bool) -> None:
         seed = Path(self.temp.name) / "seed.jpg"
         Image.new("RGB", (24, 16), color="navy").save(seed, format="JPEG")
         content = seed.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
         paths = {
-            "original": self.storage.original_root / "AstroJournal" / f"{digest}.jpg",
-            "preview": self.storage.preview_root / digest[:2] / f"{digest}.jpg",
-            "thumb": self.storage.thumb_root / digest[:2] / f"{digest}.jpg",
+            "original": self.storage.original_root / "AstroJournal" / "2026" / "M42" / f"{digest}.jpg",
+            "preview": self.storage.build_derivative_path(kind="preview", file_id=digest, extension=".jpg"),
+            "thumb": self.storage.build_derivative_path(kind="thumb", file_id=digest, extension=".jpg"),
         }
         for path in paths.values():
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -479,7 +567,17 @@ class AstroJournalResetTests(unittest.TestCase):
         )
         self.session.commit()
 
-        self._service().execute()
+        reset = self._service()
+        old_token = None
+        if defer_cleanup:
+            with patch.object(reset, "_finish_committed_cleanup", return_value=(
+                dict.fromkeys(paths, 0), 1, 0,
+            )):
+                reset.execute()
+            old_token = self.session.query(AstroFileCleanupRequest).one().token
+            self.assertTrue(all(path.is_file() for path in paths.values()))
+        else:
+            reset.execute()
 
         incoming = self.storage.incoming_root / "same.jpg"
         incoming.parent.mkdir(parents=True, exist_ok=True)
@@ -498,6 +596,7 @@ class AstroJournalResetTests(unittest.TestCase):
             storage_service=self.storage,
             incoming_path=incoming,
             job=job,
+            upload_claim=UploadClaim.from_job(job),
             original_name="same.jpg",
             extension=".jpg",
             mime_type="image/jpeg",
@@ -521,9 +620,11 @@ class AstroJournalResetTests(unittest.TestCase):
             .count(),
             1,
         )
-        self.assertTrue(
-            self.storage.resolve_storage_path(common_file.original_path).exists()
-        )
+        self.assertEqual(self.storage.resolve_storage_path(common_file.original_path), paths["original"])
+        if old_token is not None:
+            self.assertIsNone(reset.cleanup_service.process_cleanup_request(file_id=common_file.id, token=old_token))
+        self.assertEqual(paths["original"].read_bytes(), content)
+        self.assertTrue(all(path.is_file() for path in paths.values()))
 
     def test_api_confirmation_and_bearer_protection(self) -> None:
         with self.assertRaises(ValidationError):
@@ -560,19 +661,28 @@ class AstroJournalResetTests(unittest.TestCase):
                 )
         self.session.commit()
         statement_count = 0
+        commit_counts = []
 
         def count_statement(*_args):
             nonlocal statement_count
             statement_count += 1
 
+        def record_commit(_session):
+            commit_counts.append(statement_count)
+
         event.listen(self.engine, "before_cursor_execute", count_statement)
+        event.listen(self.session, "after_commit", record_commit)
         try:
             result = self._service().execute()
         finally:
             event.remove(self.engine, "before_cursor_execute", count_statement)
+            event.remove(self.session, "after_commit", record_commit)
 
         self.assertEqual(result.deleted_observation_record_count, 50)
-        self.assertLess(statement_count, 60)
+        # The bulk DB reset must stay bounded independently of record count.
+        # Post-commit unlinks deliberately use one small transaction per file.
+        self.assertLess(commit_counts[0], 60)
+        self.assertEqual(len(commit_counts), 6)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -290,6 +291,8 @@ class StorageService:
         relative_dir: str | None = None,
         destination_root: Path | None = None,
         timings: dict[str, float] | None = None,
+        preserve_incoming: bool = False,
+        before_publish: Callable[[], None] | None = None,
     ) -> Path:
         """
         incoming 파일을 최종 ORIGINAL_DIR로 이동한다.
@@ -303,6 +306,8 @@ class StorageService:
             destination_root: source별로 선택한 관리 원본 root. 미지정 시
                 기존 ORIGINAL_DIR을 사용한다.
             timings: 구간별 ms를 채울 선택 dict
+            preserve_incoming: Stage and verify a copy instead of consuming incoming.
+            before_publish: Fence the current upload claim before accepting the target.
 
         Returns:
             Path: 이동된 original 파일 경로
@@ -341,19 +346,66 @@ class StorageService:
             timings["mkdir_ms"] = elapsed_ms(started)
 
         started = time.perf_counter()
-        if target_path.exists():
+        if preserve_incoming:
+            self._publish_original_copy(
+                source_path, target_path, file_id, before_publish=before_publish,
+            )
+        elif target_path.exists():
             # 중복 해시 정책: 기존 original 유지, incoming만 제거
             source_path.unlink(missing_ok=True)
             if timings is not None:
                 timings["file_move_ms"] = elapsed_ms(started)
                 timings["duplicate_target"] = 1.0
             return target_path
-
-        self._relocate_file(source_path, target_path)
+        else:
+            self._relocate_file(source_path, target_path)
         if timings is not None:
             timings["file_move_ms"] = elapsed_ms(started)
-        logger.info("Moved incoming file to original storage: %s", target_path)
+        if preserve_incoming:
+            logger.info("Verified original storage: %s", target_path)
+        else:
+            logger.info("Moved incoming file to original storage: %s", target_path)
         return target_path
+
+    def original_matches_upload(self, path: Path, *, file_id: str, file_size: int) -> bool:
+        return (
+            path.is_file()
+            and path.stat().st_size == file_size
+            and self.calculate_sha256(path) == file_id
+        )
+
+    def _publish_original_copy(
+        self,
+        source_path: Path,
+        target_path: Path,
+        file_id: str,
+        *,
+        before_publish: Callable[[], None] | None,
+    ) -> None:
+        """Caller holds the per-SHA transaction lock through file publication."""
+        if source_path.resolve() == target_path.resolve():
+            raise ValueError("incoming and original must be different paths")
+        file_size = source_path.stat().st_size
+        # Bound crash residue to one staging file per destination. A retry under
+        # the same SHA lock discards any partial copy; it never adopts it.
+        temporary = target_path.with_name(f".{target_path.name}.astro-upload.tmp")
+        temporary.unlink(missing_ok=True)
+        if self.original_matches_upload(target_path, file_id=file_id, file_size=file_size):
+            if before_publish is not None:
+                before_publish()
+            return
+        try:
+            with source_path.open("rb") as src, temporary.open("xb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
+            if not self.original_matches_upload(temporary, file_id=file_id, file_size=file_size):
+                raise IOError("Staged original does not match the incoming upload")
+            if before_publish is not None:
+                before_publish()
+            os.replace(temporary, target_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _relocate_file(self, source_path: Path, target_path: Path) -> None:
         """

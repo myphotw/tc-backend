@@ -205,6 +205,8 @@ def process_vision_job(db: Session, job: CommonVisionJob) -> None:
     common_file = (
         db.query(CommonFile)
         .filter(CommonFile.id == job.file_id)
+        .filter(CommonFile.deleted.is_(False))
+        .populate_existing()
         .first()
     )
     if common_file is None:

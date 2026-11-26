@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from http.client import RemoteDisconnected
 import logging
 import os
@@ -13,6 +14,8 @@ from typing import Callable
 import requests
 from sqlalchemy.orm import Session
 
+from app.astrojournal.services.file_cleanup_service import AstroJournalFileCleanupService
+from app.astrojournal.models.plate_solve_job import AstroPlateSolveJob
 from app.astrojournal.services.plate_solve_queue_service import PlateSolveQueueService
 from app.common.database import SessionLocal, initialize_database
 from app.common.models.file import CommonFile
@@ -46,6 +49,12 @@ PROVIDER_POLL_INTERVAL = int(
 )
 PROVIDER_TIMEOUT = int(os.environ.get("PLATE_SOLVE_PROVIDER_TIMEOUT", "1800"))
 LEASE_SECONDS = int(os.environ.get("PLATE_SOLVE_LEASE_SECONDS", "300"))
+CLEANUP_RETRY_INTERVAL = 30
+CLEANUP_BATCH_SIZE = 20
+
+
+class PlateSolveDrainError(RuntimeError):
+    """The shutdown path could not confirm a durable return of its claim."""
 
 
 @dataclass(frozen=True)
@@ -72,10 +81,21 @@ def _run_worker(poll_interval: int, stopping: WorkerShutdown) -> None:
     monitor = WorkerMonitor(worker_id)
     monitor.start()
     logger.info("Plate Solve worker started worker_id=%s", worker_id)
+    after_file_id = 0
+    after_incoming_job_id = ""
+    next_cleanup = 0.0
     try:
         while not stopping.requested:
             monitor.maybe_heartbeat()
             try:
+                if time.monotonic() >= next_cleanup:
+                    next_cleanup = time.monotonic() + CLEANUP_RETRY_INTERVAL
+                    after_file_id = _retry_pending_cleanup(
+                        SessionLocal, after_file_id=after_file_id, shutdown=stopping,
+                    )
+                    after_incoming_job_id = _retry_pending_reset_incoming(
+                        SessionLocal, after_job_id=after_incoming_job_id, shutdown=stopping,
+                    )
                 processed = process_next_plate_solve_job(
                     monitor=monitor,
                     worker_id=worker_id,
@@ -83,12 +103,15 @@ def _run_worker(poll_interval: int, stopping: WorkerShutdown) -> None:
                 )
                 if not processed:
                     stopping.wait(poll_interval)
+            except PlateSolveDrainError:
+                logger.exception("Plate Solve shutdown failed worker_id=%s", worker_id)
+                raise
             except Exception:
                 logger.exception("Unexpected Plate Solve worker error")
                 stopping.wait(poll_interval)
     finally:
         monitor.stop()
-        logger.info("Plate Solve worker shutdown complete worker_id=%s", worker_id)
+    logger.info("Plate Solve worker shutdown complete worker_id=%s", worker_id)
 
 
 def resolve_plate_solve_worker_id() -> str:
@@ -126,6 +149,7 @@ def process_next_plate_solve_job(
             return False
         job_id = str(claimed.id)
         common_file_id = int(claimed.common_file_id)
+        claim_started_at = claimed.started_at
         submission_id = (
             int(claimed.provider_submission_id)
             if claimed.provider_submission_id is not None
@@ -172,15 +196,18 @@ def process_next_plate_solve_job(
                 job_id,
                 common_file_id,
             )
-            _reserve_submit_usage(session_factory)
+            _reserve_submit_usage(session_factory, shutdown)
             # Do not interrupt submit -> persist-ID on SIGTERM/SIGINT. Once
-            # this request starts, finish it and save its ID before yielding.
+            # this final admission check passes, finish and save the ID.
+            if shutdown is not None:
+                shutdown.check()
             submitted = client.submit(image_path=work.image_path)
             submission_id = int(submitted["submission_id"])
             _record_submission(
                 session_factory,
                 job_id=job_id,
                 worker_id=worker_id,
+                claim_started_at=claim_started_at,
                 submission_id=submission_id,
             )
         else:
@@ -199,6 +226,7 @@ def process_next_plate_solve_job(
                 provider_job_id=provider_job_id,
                 job_id=job_id,
                 worker_id=worker_id,
+                claim_started_at=claim_started_at,
                 session_factory=session_factory,
                 monitor=monitor,
                 lease_seconds=lease_seconds,
@@ -221,7 +249,9 @@ def process_next_plate_solve_job(
                 exc.resource,
                 exc.provider_id,
             )
-            _reserve_submit_usage(session_factory)
+            _reserve_submit_usage(session_factory, shutdown)
+            if shutdown is not None:
+                shutdown.check()
             submitted = client.submit(image_path=work.image_path)
             submission_id = int(submitted["submission_id"])
             provider_job_id = None
@@ -229,6 +259,7 @@ def process_next_plate_solve_job(
                 session_factory,
                 job_id=job_id,
                 worker_id=worker_id,
+                claim_started_at=claim_started_at,
                 submission_id=submission_id,
             )
             provider = _poll_provider(
@@ -237,6 +268,7 @@ def process_next_plate_solve_job(
                 provider_job_id=None,
                 job_id=job_id,
                 worker_id=worker_id,
+                claim_started_at=claim_started_at,
                 session_factory=session_factory,
                 monitor=monitor,
                 lease_seconds=lease_seconds,
@@ -248,33 +280,32 @@ def process_next_plate_solve_job(
         provider["wcs"] = _fetch_optional_wcs(client, provider=provider)
         result_db = session_factory()
         try:
-            PlateSolveQueueService(result_db).complete(
+            queue = PlateSolveQueueService(result_db, claim_started_at=claim_started_at)
+            completed = queue.complete(
                 job_id=job_id,
                 worker_id=worker_id,
                 provider=provider,
             )
+            retired = queue.repository.is_retired(completed)
         finally:
             result_db.close()
         if monitor is not None:
             monitor.mark_processed()
         logger.info(
-            "Completed Plate Solve job_id=%s common_file_id=%s",
+            "Finished Plate Solve claim job_id=%s common_file_id=%s result_discarded=%s",
             job_id,
             common_file_id,
+            retired,
         )
     except WorkerShutdownRequested:
-        retry_db = session_factory()
-        try:
-            # Existing transient return preserves provider IDs/attempts and
-            # clears owner/lease. Do not classify shutdown as provider failure.
-            PlateSolveQueueService(retry_db).requeue_transient(
-                job_id=job_id,
-                worker_id=worker_id,
-                error_message="Worker shutdown requested",
-            )
-        finally:
-            retry_db.close()
-        logger.info("Plate Solve job returned for shutdown job_id=%s", job_id)
+        returned = _return_claim(
+            session_factory, job_id=job_id, worker_id=worker_id,
+            claim_started_at=claim_started_at, error_message="Worker shutdown requested",
+            shutdown=shutdown,
+        )
+        logger.info(
+            "Plate Solve shutdown handling job_id=%s status=%s", job_id, returned.status,
+        )
     except Exception as exc:
         if (
             submission_id is not None or provider_job_id is not None
@@ -286,22 +317,20 @@ def process_next_plate_solve_job(
                 submission_id,
                 exc_info=True,
             )
-            retry_db = session_factory()
-            try:
-                PlateSolveQueueService(retry_db).requeue_transient(
-                    job_id=job_id,
-                    worker_id=worker_id,
-                    error_message=str(exc)[:4000],
-                )
-            finally:
-                retry_db.close()
+            _return_claim(
+                session_factory, job_id=job_id, worker_id=worker_id,
+                claim_started_at=claim_started_at, error_message=str(exc)[:4000],
+                shutdown=shutdown,
+            )
             if monitor is not None:
                 monitor.maybe_heartbeat(current_job_id=None, force=True)
         else:
             logger.exception("Plate Solve job failed job_id=%s", job_id)
             failure_db = session_factory()
             try:
-                PlateSolveQueueService(failure_db).fail(
+                PlateSolveQueueService(
+                    failure_db, claim_started_at=claim_started_at,
+                ).fail(
                     job_id=job_id,
                     worker_id=worker_id,
                     error_message=str(exc)[:4000],
@@ -311,9 +340,95 @@ def process_next_plate_solve_job(
             if monitor is not None:
                 monitor.mark_failed()
     finally:
-        if client is not None:
-            client.close()
+        try:
+            if client is not None:
+                client.close()
+        finally:
+            # Queue writes and their locks are finished before touching assets.
+            if shutdown is None or not shutdown.requested:
+                _retry_single_cleanup(session_factory, file_id=common_file_id)
     return True
+
+
+def _return_claim(
+    session_factory: Callable[[], Session], *, job_id: str, worker_id: str,
+    claim_started_at: datetime | None, error_message: str, shutdown: WorkerShutdown | None,
+) -> AstroPlateSolveJob:
+    try:
+        with session_factory() as retry_db:
+            return PlateSolveQueueService(
+                retry_db, claim_started_at=claim_started_at,
+            ).requeue_transient(
+                job_id=job_id, worker_id=worker_id, error_message=error_message,
+            )
+    except Exception as exc:
+        if shutdown is not None and shutdown.requested:
+            raise PlateSolveDrainError(
+                f"Could not confirm shutdown return for job_id={job_id}; "
+                "an outstanding claim depends on lease expiry",
+            ) from exc
+        raise
+
+
+def _retry_single_cleanup(
+    session_factory: Callable[[], Session], *, file_id: int, token: str | None = None,
+) -> None:
+    try:
+        with session_factory() as db:
+            cleanup = AstroJournalFileCleanupService(db)
+            if token is None:
+                cleanup.retry_file_cleanup(file_id=file_id)
+            else:
+                cleanup.process_cleanup_request(file_id=file_id, token=token)
+    except Exception:
+        # The durable delete intent remains for the next sweep.
+        logger.exception(
+            "AstroJournal deferred cleanup failed common_file_id=%s", file_id,
+        )
+
+
+def _retry_pending_cleanup(
+    session_factory: Callable[[], Session], *, after_file_id: int, shutdown: WorkerShutdown,
+) -> int:
+    try:
+        with session_factory() as db:
+            pending = AstroJournalFileCleanupService(db).pending_file_cleanup(
+                after_file_id=after_file_id, limit=CLEANUP_BATCH_SIZE,
+            )
+    except Exception:
+        logger.exception("Unable to read deferred Plate Solve cleanup candidates")
+        return after_file_id
+    for file_id, token in pending:
+        if shutdown.requested:
+            return after_file_id
+        _retry_single_cleanup(session_factory, file_id=file_id, token=token)
+        after_file_id = file_id
+    return after_file_id if len(pending) == CLEANUP_BATCH_SIZE else 0
+
+
+def _retry_pending_reset_incoming(
+    session_factory: Callable[[], Session], *, after_job_id: str, shutdown: WorkerShutdown,
+) -> str:
+    if shutdown.requested:
+        return after_job_id
+    try:
+        with session_factory() as db:
+            pending = AstroJournalFileCleanupService(db).pending_reset_incoming_cleanup(
+                after_job_id=after_job_id, limit=CLEANUP_BATCH_SIZE,
+            )
+    except Exception:
+        logger.exception("Unable to read AstroJournal Reset incoming cleanup candidates")
+        return after_job_id
+    for job_id in pending:
+        if shutdown.requested:
+            return after_job_id
+        try:
+            with session_factory() as db:
+                AstroJournalFileCleanupService(db).process_reset_incoming_cleanup(upload_job_id=job_id)
+        except Exception:
+            logger.exception("AstroJournal Reset incoming cleanup deferred job_id=%s", job_id)
+        after_job_id = job_id
+    return after_job_id if len(pending) == CLEANUP_BATCH_SIZE else ""
 
 
 def _load_work(
@@ -372,14 +487,23 @@ def _resolve_api_key(session_factory: Callable[[], Session]) -> str | None:
         db.close()
 
 
-def _reserve_submit_usage(session_factory: Callable[[], Session]) -> None:
+def _reserve_submit_usage(
+    session_factory: Callable[[], Session], shutdown: WorkerShutdown | None = None,
+) -> None:
     db = session_factory()
     try:
         reserved = ApiUsageRepository(db).reserve_usage(
             provider=ApiProvider.ASTROMETRY,
             api_name=ApiName.PLATESOLVE,
             units=1,
+            commit=False,
         )
+        # If shutdown arrives during the reservation, return without committing
+        # it. A signal during/after COMMIT is still caught at submit admission,
+        # but we do not refund a committed counter outside its transaction.
+        if shutdown is not None:
+            shutdown.check()
+        db.commit()
         if not reserved:
             raise ApiClientError(
                 "Plate Solve monthly limit exceeded",
@@ -394,11 +518,12 @@ def _record_submission(
     *,
     job_id: str,
     worker_id: str,
+    claim_started_at: datetime | None,
     submission_id: int,
 ) -> None:
     db = session_factory()
     try:
-        PlateSolveQueueService(db).record_submission(
+        PlateSolveQueueService(db, claim_started_at=claim_started_at).record_submission(
             job_id=job_id,
             worker_id=worker_id,
             submission_id=submission_id,
@@ -412,11 +537,12 @@ def _record_provider_job(
     *,
     job_id: str,
     worker_id: str,
+    claim_started_at: datetime | None,
     provider_job_id: int,
 ) -> None:
     db = session_factory()
     try:
-        PlateSolveQueueService(db).record_provider_job(
+        PlateSolveQueueService(db, claim_started_at=claim_started_at).record_provider_job(
             job_id=job_id,
             worker_id=worker_id,
             provider_job_id=provider_job_id,
@@ -430,11 +556,12 @@ def _record_replacement_submission(
     *,
     job_id: str,
     worker_id: str,
+    claim_started_at: datetime | None,
     submission_id: int,
 ) -> None:
     db = session_factory()
     try:
-        PlateSolveQueueService(db).record_replacement_submission(
+        PlateSolveQueueService(db, claim_started_at=claim_started_at).record_replacement_submission(
             job_id=job_id,
             worker_id=worker_id,
             submission_id=submission_id,
@@ -448,11 +575,12 @@ def _touch_lease(
     *,
     job_id: str,
     worker_id: str,
+    claim_started_at: datetime | None,
     lease_seconds: int,
 ) -> None:
     db = session_factory()
     try:
-        touched = PlateSolveQueueService(db).touch_lease(
+        touched = PlateSolveQueueService(db, claim_started_at=claim_started_at).touch_lease(
             job_id=job_id,
             worker_id=worker_id,
             lease_seconds=lease_seconds,
@@ -470,6 +598,7 @@ def _poll_provider(
     provider_job_id: int | None,
     job_id: str,
     worker_id: str,
+    claim_started_at: datetime | None = None,
     session_factory: Callable[[], Session],
     monitor: WorkerMonitor | None,
     lease_seconds: int,
@@ -485,6 +614,7 @@ def _poll_provider(
             session_factory,
             job_id=job_id,
             worker_id=worker_id,
+            claim_started_at=claim_started_at,
             lease_seconds=lease_seconds,
         )
         if monitor is not None:
@@ -500,6 +630,7 @@ def _poll_provider(
                     session_factory,
                     job_id=job_id,
                     worker_id=worker_id,
+                    claim_started_at=claim_started_at,
                     provider_job_id=provider_job_id,
                 )
                 continue

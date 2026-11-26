@@ -11,6 +11,7 @@ from app.common.schemas.external_api import PlateSolveResult
 class ObservationRecordCreate(BaseModel):
     file_id: int
     client_record_id: UUID | None = None
+    upload_job_id: UUID | None = None
     catalog_object_id: str | None = Field(default=None, max_length=255)
     captured_at: datetime
     latitude: float | None = Field(default=None, ge=-90, le=90)

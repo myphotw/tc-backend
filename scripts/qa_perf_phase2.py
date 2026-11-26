@@ -106,7 +106,7 @@ def main() -> int:
     from app.common.models.file import CommonFile
     from app.common.models.file_metadata import CommonFileMetadata
     from app.common.models.metadata_history import CommonMetadataHistory
-    from app.common.repositories.upload_job_repository import UploadJobRepository
+    from app.common.repositories.upload_job_repository import UploadClaim, UploadJobRepository
     from app.common.repositories.vision_job_repository import VisionJobRepository
     from app.common.repositories.metadata_repository import (
         MetadataRepository,
@@ -141,7 +141,7 @@ def main() -> int:
             job = db.query(UploadJob).filter(UploadJob.job_id == job_id).first()
             assert job is not None
             UploadJobRepository(db).mark_processing(job)
-            process_upload_job(db, job)
+            process_upload_job(db, job, claim=UploadClaim.from_job(job))
         finally:
             db.close()
 
@@ -280,14 +280,15 @@ def main() -> int:
             incoming_path="incoming/does-not-exist-phase2.jpg",
         )
         UploadJobRepository(db).mark_processing(bad)
+        claim = UploadClaim.from_job(bad)
         try:
-            process_upload_job(db, bad)
+            process_upload_job(db, bad, claim=claim)
             report["regression"]["worker_failure_continue"] = "FAIL: expected error"
         except Exception:
             db.rollback()
             fresh = UploadJobRepository(db).get(bad.job_id)
             if fresh and fresh.status != UploadJobStatus.FAILED:
-                UploadJobRepository(db).mark_failed(fresh, error_message="phase2 expected")
+                UploadJobRepository(db, claim=claim).mark_failed(fresh, error_message="phase2 expected")
             # next waiting job still processable
             nxt = UploadJobRepository(db).get_next_waiting_job()
             report["regression"]["worker_failure_continue"] = "PASS"

@@ -3,7 +3,9 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from PIL import Image
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -14,12 +16,17 @@ from app.common.models.upload_job import UploadJob
 from app.common.repositories.file_service_repository import FileServiceRepository
 from app.common.schema_sync import initialize_database
 from app.common.services.gallery_service import GalleryService
+from app.common.services.storage_service import StorageService
+from worker import background_worker
+from app.common.repositories.upload_job_repository import UploadClaim
 from worker.plugins.base import PluginContext
 from worker.plugins.hash_plugin import HashPlugin
 from worker.plugins.storage_plugin import StoragePlugin
 
 
 class FakeStorageService:
+    original_matches_upload = StorageService.original_matches_upload
+
     def __init__(self, digest: str) -> None:
         self.digest = digest
         self.deleted_paths: list[str] = []
@@ -29,6 +36,10 @@ class FakeStorageService:
 
     def delete_incoming(self, incoming_path: str) -> None:
         self.deleted_paths.append(incoming_path)
+
+    @staticmethod
+    def resolve_storage_path(path: str) -> Path:
+        return Path(path)
 
     def move_to_storage(self, **kwargs) -> Path:
         return Path("PhotoPlatform/original") / f"{kwargs['file_id']}{kwargs['extension']}"
@@ -103,26 +114,25 @@ class SprintB2Tests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             incoming = Path(directory) / "astro.jpg"
-            incoming.write_bytes(b"same bytes")
+            Image.new("RGB", (20, 10)).save(incoming, format="JPEG")
+            original = Path(directory) / "existing.jpg"
+            original.write_bytes(incoming.read_bytes())
+            file.original_path = str(original)
             job = UploadJob(
                 job_id="b2000000-0000-0000-0000-000000000001",
                 source_type="UPLOAD",
                 status="PROCESSING",
-                incoming_path="incoming/astro.jpg",
+                incoming_path=str(incoming),
                 service_name="AstroJournal",
             )
+            self.session.add(job)
+            self.session.commit()
             storage = FakeStorageService(digest)
-            context = PluginContext(
-                db=self.session,
-                storage_service=storage,
-                incoming_path=incoming,
-                job=job,
-                service_name="AstroJournal",
-            )
-            HashPlugin().run(context)
+            with patch.object(background_worker, "StorageService", return_value=storage):
+                background_worker.process_upload_job(self.session, job, claim=UploadClaim.from_job(job))
 
-        self.assertTrue(context.stop_pipeline)
-        self.assertEqual(context.common_file.id, file.id)
+        self.assertEqual(job.status, "COMPLETED")
+        self.assertEqual(job.file_id, file.file_id)
         self.assertEqual(self.session.query(CommonFile).count(), 1)
         self.assertEqual(
             self.session.query(CommonFileService)
@@ -130,8 +140,9 @@ class SprintB2Tests(unittest.TestCase):
             .count(),
             2,
         )
-        self.assertIn("LINK_CREATED", context.processing_log)
-        self.assertEqual(storage.deleted_paths, ["incoming/astro.jpg"])
+        self.assertIn("LINK_CREATED", job.processing_log)
+        self.assertIn("DUPLICATE_FOUND", job.processing_log)
+        self.assertEqual(storage.deleted_paths, [str(incoming)])
 
     def test_same_service_duplicate_does_not_create_second_link(self) -> None:
         digest = "3" * 64

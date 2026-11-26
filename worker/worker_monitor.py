@@ -8,7 +8,7 @@ import time
 
 from app.common.database import SessionLocal
 from app.common.config import settings
-from app.common.repositories.upload_job_repository import UploadJobRepository
+from app.common.repositories.upload_job_repository import UploadClaim, UploadJobRepository
 from app.common.repositories.worker_status_repository import (
     WorkerStatusRepository,
     WorkerStatusValue,
@@ -91,12 +91,15 @@ class WorkerMonitor:
         current_job_id: str | None = None,
         force: bool = False,
         touch_job_lease: bool = False,
+        upload_claim: UploadClaim | None = None,
     ) -> None:
         """
         heartbeat_interval 경과 시 WorkerStatus heartbeat를 갱신한다.
 
         로그별 commit을 만들지 않으며, 별도 짧은 Session으로 수행한다.
         """
+        if touch_job_lease and (upload_claim is None or upload_claim.job_id != current_job_id):
+            raise ValueError("Updating an upload lease requires its current claim")
         now = time.monotonic()
         interval = (
             self.job_heartbeat_interval
@@ -106,10 +109,10 @@ class WorkerMonitor:
         if not force and now - self._last_heartbeat_at < interval:
             if (
                 touch_job_lease
-                and current_job_id is not None
+                and upload_claim is not None
                 and now - self._last_job_touch_at >= interval
             ):
-                self._touch_job_lease(current_job_id)
+                self._touch_job_lease(upload_claim)
             return
 
         db = SessionLocal()
@@ -120,9 +123,9 @@ class WorkerMonitor:
                 clear_current_job=current_job_id is None,
             )
             self._last_heartbeat_at = now
-            if touch_job_lease and current_job_id is not None:
-                UploadJobRepository(db).touch_processing_lease(job_id=current_job_id)
-                self._last_job_touch_at = now
+            if touch_job_lease and upload_claim is not None:
+                if UploadJobRepository(db, claim=upload_claim).touch_processing_lease(job_id=upload_claim.job_id):
+                    self._last_job_touch_at = now
         except Exception:
             logger.exception("Failed to update heartbeat: %s", self.worker_name)
         finally:
@@ -133,18 +136,17 @@ class WorkerMonitor:
 
         Plugin processing transaction이 UploadJob row를 보유할 수 있으므로 별도
         Session에서 같은 row의 lease를 갱신하면 self-deadlock이 발생할 수 있다.
-        P1: Multi-worker stale recovery는 live WorkerStatus의 heartbeat와
-        current_job_id를 함께 보는 방식으로 재설계해야 한다.
+        Upload lease renewal is handled separately and fenced by claim generation.
         """
         self.maybe_heartbeat(current_job_id=current_job_id)
 
-    def _touch_job_lease(self, job_id: str) -> None:
+    def _touch_job_lease(self, claim: UploadClaim) -> None:
         db = SessionLocal()
         try:
-            UploadJobRepository(db).touch_processing_lease(job_id=job_id)
-            self._last_job_touch_at = time.monotonic()
+            if UploadJobRepository(db, claim=claim).touch_processing_lease(job_id=claim.job_id):
+                self._last_job_touch_at = time.monotonic()
         except Exception:
-            logger.exception("Failed to touch job lease job_id=%s", job_id)
+            logger.exception("Failed to touch job lease job_id=%s", claim.job_id)
         finally:
             db.close()
 

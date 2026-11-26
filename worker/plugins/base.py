@@ -3,14 +3,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from sqlalchemy.orm import Session
 
 from app.common.models.file import CommonFile
 from app.common.models.upload_job import UploadJob
 from app.common.models.vision_job import CommonVisionJob
-from app.common.repositories.upload_job_repository import UploadJobRepository
+from app.common.repositories.upload_job_repository import UploadClaim, UploadJobRepository
 from app.common.services.storage_service import StorageService
 
 if TYPE_CHECKING:
@@ -27,6 +27,7 @@ class PluginContext:
     storage_service: StorageService
     incoming_path: Path | None = None
     job: UploadJob | None = None
+    upload_claim: UploadClaim | None = None
     job_repository: UploadJobRepository | None = None
     vision_job: CommonVisionJob | None = None
     file_id: str | None = None
@@ -50,6 +51,7 @@ class PluginContext:
     storage_path: Path | None = None
     error_message: str | None = None
     stop_pipeline: bool = False
+    astro_reused_upload: bool = False
     has_gps: bool = False
     gps_lat: float | None = None
     gps_lon: float | None = None
@@ -62,6 +64,7 @@ class PluginContext:
     service_name: str = "MemoryKeeper"
     worker_id: str | None = None
     worker_monitor: Any | None = None
+    on_upload_progress: Callable[[], None] | None = None
 
     def is_plugin_enabled(self, plugin_name: str) -> bool:
         """Plugin enable 여부를 반환한다. 기본값은 True."""
@@ -69,6 +72,8 @@ class PluginContext:
 
     def notify_plugin_boundary(self) -> None:
         """Plugin 경계에서 throttled worker heartbeat를 호출한다."""
+        if self.on_upload_progress is not None:
+            self.on_upload_progress()
         monitor = self.worker_monitor
         if monitor is None:
             return

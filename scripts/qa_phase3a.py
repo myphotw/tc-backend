@@ -134,6 +134,7 @@ def test_postgres_parallel_and_stale(job_count: int = 20) -> dict:
     from app.common.database import SessionLocal
     from app.common.models.upload_job import UploadJob
     from app.common.repositories.upload_job_repository import (
+        UploadClaim,
         UploadJobRepository,
         UploadJobStatus,
     )
@@ -289,11 +290,10 @@ def test_postgres_parallel_and_stale(job_count: int = 20) -> dict:
             # For test isolation, process unintended quickly later.
             if claimed.job_id != stale_job_id:
                 # put back to WAITING for isolation
-                claimed.status = UploadJobStatus.WAITING
-                claimed.started_at = None
-                db.commit()
+                UploadJobRepository(db, claim=UploadClaim.from_job(claimed)).requeue_claim(job_id=claimed.job_id)
                 claimed = None
         assert claimed is not None and claimed.job_id == stale_job_id
+        claim = UploadClaim.from_job(claimed)
     finally:
         db.close()
 
@@ -302,7 +302,7 @@ def test_postgres_parallel_and_stale(job_count: int = 20) -> dict:
     try:
         job = UploadJobRepository(db).get(stale_job_id)
         assert job is not None
-        process_upload_job(db, job, worker_id="UploadWorker-B")
+        process_upload_job(db, job, claim=claim, worker_id="UploadWorker-B")
         done = UploadJobRepository(db).get(stale_job_id)
         report["tests"]["stale_recovery"] = {
             "pass": stale_ok and done is not None and done.status == UploadJobStatus.COMPLETED,

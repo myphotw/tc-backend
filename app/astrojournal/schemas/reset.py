@@ -42,3 +42,5 @@ class AstroJournalResetExecuteResponse(BaseModel):
     deleted_plate_solve_result_count: int
     deleted_photo_object_count: int
     reset_event_cursor: int
+    pending_file_cleanup_count: int = 0
+    pending_incoming_cleanup_count: int = 0

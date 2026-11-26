@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app.common.model_registry import Base
@@ -15,6 +15,7 @@ from app.common.models.file_metadata import CommonFileMetadata
 from app.common.models.file_service import CommonFileService
 from app.common.models.upload_job import UploadJob
 from app.common.repositories.file_service_repository import FileServiceRepository
+from app.common.repositories.upload_job_repository import UploadClaim
 from app.common.repositories.metadata_repository import MetadataRepository
 from app.memorykeeper.models.file_state import MemoryKeeperFileState
 from app.memorykeeper.services.capture_date_service import (
@@ -176,6 +177,16 @@ class CaptureDateCalculationTests(unittest.TestCase):
 class CaptureDateDualWriteTests(unittest.TestCase):
     def setUp(self) -> None:
         self.engine = create_engine("sqlite:///:memory:")
+
+        # A SAVEPOINT before the first write must not commit outside the outer transaction.
+        @event.listens_for(self.engine, "connect")
+        def disable_legacy_sqlite_transactions(dbapi_connection, _):
+            dbapi_connection.isolation_level = None
+
+        @event.listens_for(self.engine, "begin")
+        def begin_sqlite_transaction(connection):
+            connection.exec_driver_sql("BEGIN")
+
         Base.metadata.create_all(self.engine)
         self.db = sessionmaker(bind=self.engine, expire_on_commit=False)()
         self.counter = 0
@@ -339,6 +350,10 @@ class CaptureDateDualWriteTests(unittest.TestCase):
                 service_name="AstroJournal",
             )
 
+            # Storage publishes an AstroJournal hold on a real claimed job.
+            self.db.add(context.job)
+            self.db.commit()
+            context.upload_claim = UploadClaim.from_job(context.job)
             StoragePlugin().run(context)
 
         self.assertEqual(context.file_service_link.service_name, "AstroJournal")

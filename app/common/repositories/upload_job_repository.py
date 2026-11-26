@@ -5,16 +5,30 @@ from __future__ import annotations
 import logging
 import re
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Iterator
+from typing import Callable, Iterator
 
-from sqlalchemy import case, func, update
+from sqlalchemy import and_, case, event, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.common.models.file import CommonFile
 from app.common.models.upload_job import UploadJob
 
 logger = logging.getLogger(__name__)
+
+# Machine-readable log lines on completed AstroJournal uploads.
+# Match the escaped line delimiter used by the existing upload log.
+_ASTRO_AWAITING_OBSERVATION = "\\nASTRO_REUSE_AWAITING_OBSERVATION\\n"
+_ASTRO_OBSERVATION_CREATED = "\\nASTRO_REUSE_OBSERVATION_CREATED\\n"
+
+
+def _astro_storage_hold(file_sha: str, *, restored: bool = False) -> str:
+    # SHA lives in this staged marker so PROCESSING jobs do not expose a
+    # backend_file_id before the existing upload completion boundary.
+    kind = "RESTORE" if restored else "STORAGE"
+    return f"\\nASTRO_{kind}_AWAITING_OBSERVATION:{file_sha}\\n"
+
 
 _CLAIMED_WORKER_RE = re.compile(r"CLAIMED worker=([^\s\\]+)")
 
@@ -35,11 +49,109 @@ class UploadJobStatus:
     FAILED = "FAILED"
 
 
+@dataclass(frozen=True)
+class UploadClaim:
+    """A job-scoped generation, captured from the committed claim, not a later lookup."""
+
+    job_id: str
+    generation: int
+
+    @classmethod
+    def from_job(cls, job: UploadJob) -> UploadClaim:
+        if job.status != UploadJobStatus.PROCESSING or job.retry_count is None:
+            raise ValueError("Expected a persisted PROCESSING upload claim")
+        return cls(job.job_id, job.retry_count)
+
+
+class UploadClaimLost(RuntimeError):
+    """This attempt no longer owns the upload job."""
+
+
 class UploadJobRepository:
     """common_upload_jobs 저장소."""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: Session, *, claim: UploadClaim | None = None) -> None:
         self.db = db
+        self.claim = claim
+        self._guarding_logs = False
+        self._pending_logs: list[str] | None = None
+
+    def _claim_conditions(self, job_id: str) -> tuple:
+        claim = self.claim
+        if claim is None or claim.job_id != job_id:
+            raise UploadClaimLost(f"No matching upload claim: job_id={job_id}")
+        return (
+            UploadJob.job_id == claim.job_id,
+            UploadJob.status == UploadJobStatus.PROCESSING,
+            UploadJob.retry_count == claim.generation,
+        )
+
+    def require_current_claim(self, job_id: str, *, lock: bool = False) -> None:
+        conditions = self._claim_conditions(job_id)
+        with self.db.no_autoflush:
+            if lock and self._dialect_name() != "postgresql":
+                # SQLite ignores FOR UPDATE. Acquire its write lock with the
+                # same compare-and-set predicate before a guarded ORM write.
+                found = self.db.execute(
+                    update(UploadJob).where(*conditions)
+                    .values(retry_count=UploadJob.retry_count)
+                    .execution_options(synchronize_session=False)
+                ).rowcount == 1
+            else:
+                query = self.db.query(UploadJob.id).filter(*conditions)
+                if lock:
+                    query = query.with_for_update()
+                found = query.scalar() is not None
+        if not found:
+            raise UploadClaimLost(f"Upload claim is no longer current: job_id={job_id}")
+
+    @contextmanager
+    def guard_processing_logs(
+        self,
+        pending_logs: list[str] | None = None,
+        *,
+        check_progress: Callable[[], None] | None = None,
+    ) -> Iterator[None]:
+        """Fence ORM log flushes, including commits inside individual plugins."""
+        claim = self.claim
+        if check_progress is not None and claim is None:
+            raise ValueError("An upload claim is required to renew the lease at commit")
+
+        def before_flush(session: Session, *_: object) -> None:
+            if check_progress is not None:
+                check_progress()
+            for job in session.dirty:
+                if isinstance(job, UploadJob) and session.is_modified(job, include_collections=False):
+                    self.require_current_claim(job.job_id, lock=True)
+
+        def before_commit(session: Session) -> None:
+            if check_progress is not None and claim is not None and not session.in_nested_transaction():
+                check_progress()
+                session.flush()
+                # The background heartbeat can skip a lock we hold. Refresh
+                # after the pipeline's writes, just before releasing it, not
+                # from a second session that could wait on our own row lock.
+                check_progress()
+                self._renew_processing_lease(claim.job_id)
+
+        def after_commit(session: Session) -> None:
+            # Releasing a savepoint does not make these lines durable.
+            if pending_logs is not None and not session.in_nested_transaction():
+                pending_logs.clear()
+
+        event.listen(self.db, "before_flush", before_flush)
+        event.listen(self.db, "before_commit", before_commit)
+        event.listen(self.db, "after_commit", after_commit)
+        self._guarding_logs = True
+        self._pending_logs = pending_logs
+        try:
+            yield
+        finally:
+            self._guarding_logs = False
+            self._pending_logs = None
+            event.remove(self.db, "before_flush", before_flush)
+            event.remove(self.db, "before_commit", before_commit)
+            event.remove(self.db, "after_commit", after_commit)
 
     @contextmanager
     def _commit_keep_state(self) -> Iterator[None]:
@@ -195,6 +307,7 @@ class UploadJobRepository:
             self.db.query(UploadJob)
             .filter(UploadJob.status == UploadJobStatus.WAITING)
             .order_by(*self._waiting_order_by())
+            .populate_existing()
             .with_for_update(skip_locked=True)
             .first()
         )
@@ -233,6 +346,7 @@ class UploadJobRepository:
             self.db.query(UploadJob)
             .filter(UploadJob.status == UploadJobStatus.WAITING)
             .order_by(*self._waiting_order_by())
+            .populate_existing()
             .first()
         )
         if job is None:
@@ -245,6 +359,7 @@ class UploadJobRepository:
             update(UploadJob)
             .where(UploadJob.id == job.id)
             .where(UploadJob.status == UploadJobStatus.WAITING)
+            .where(UploadJob.retry_count == job.retry_count)
             .values(
                 status=UploadJobStatus.PROCESSING,
                 started_at=now,
@@ -298,6 +413,7 @@ class UploadJobRepository:
                     .filter(UploadJob.started_at < threshold)
                     .order_by(UploadJob.started_at.asc(), UploadJob.id.asc())
                     .limit(limit)
+                    .populate_existing()
                     .with_for_update(skip_locked=True)
                     .all()
                 )
@@ -364,12 +480,13 @@ class UploadJobRepository:
                 .filter(UploadJob.status == UploadJobStatus.PROCESSING)
                 .filter(UploadJob.completed_at.is_(None))
                 .filter(UploadJob.started_at < threshold)
+                .populate_existing()
                 .first()
             )
             if job is None:
                 continue
             previous_worker = self.extract_claimed_worker(job.processing_log)
-            new_log = (job.processing_log or "") + (
+            recovery_line = (
                 f"STALE_JOB_RECOVERED previous_worker="
                 f"{previous_worker or 'unknown'} by={worker_id}\\n"
             )
@@ -378,15 +495,19 @@ class UploadJobRepository:
                 .where(UploadJob.id == job.id)
                 .where(UploadJob.status == UploadJobStatus.PROCESSING)
                 .where(UploadJob.completed_at.is_(None))
+                .where(UploadJob.retry_count == job.retry_count)
+                .where(UploadJob.started_at < threshold)
                 .values(
                     status=UploadJobStatus.WAITING,
                     started_at=None,
                     error_message=None,
-                    retry_count=(job.retry_count or 0) + 1,
-                    processing_log=new_log,
+                    retry_count=UploadJob.retry_count + 1,
+                    processing_log=func.coalesce(UploadJob.processing_log, "") + recovery_line,
                 )
+                .execution_options(synchronize_session=False)
             )
             if result.rowcount:
+                self.db.expire(job)
                 recovered += 1
         if recovered:
             with self._commit_keep_state():
@@ -395,19 +516,41 @@ class UploadJobRepository:
             self.db.rollback()
         return recovered
 
-    def touch_processing_lease(self, *, job_id: str) -> bool:
-        """
-        PROCESSING Job의 lease(started_at)를 갱신한다.
-
-        updated_at 컬럼이 없어 started_at을 heartbeat lease로 사용한다.
-        """
+    def _renew_processing_lease(self, job_id: str) -> bool:
+        conditions = (*self._claim_conditions(job_id), UploadJob.completed_at.is_(None))
         now = datetime.now(timezone.utc)
+        statement = update(UploadJob).where(*conditions).values(started_at=now)
+        if self._dialect_name() == "postgresql":
+            # Select and lock the current generation in the same statement.
+            # A busy row is not a lost claim; the caller may try again later.
+            candidate = select(UploadJob.id).where(*conditions).with_for_update(skip_locked=True)
+            statement = statement.where(UploadJob.id.in_(candidate))
+        with self.db.no_autoflush:
+            return self.db.execute(statement.execution_options(synchronize_session=False)).rowcount == 1
+
+    def touch_processing_lease(self, *, job_id: str) -> bool:
+        """Commit a claim-scoped lease renewal, skipping busy PostgreSQL rows."""
+        if not self._renew_processing_lease(job_id):
+            self.db.rollback()
+            return False
+        with self._commit_keep_state():
+            pass
+        return True
+
+    def requeue_claim(self, *, job_id: str) -> bool:
+        """Return only the caller's current claim to WAITING and invalidate it."""
+        try:
+            self.require_current_claim(job_id, lock=True)
+        except UploadClaimLost:
+            self.db.rollback()
+            return False
+        self.db.flush()
         result = self.db.execute(
-            update(UploadJob)
-            .where(UploadJob.job_id == job_id)
-            .where(UploadJob.status == UploadJobStatus.PROCESSING)
-            .where(UploadJob.completed_at.is_(None))
-            .values(started_at=now)
+            update(UploadJob).where(*self._claim_conditions(job_id)).values(
+                status=UploadJobStatus.WAITING,
+                started_at=None,
+                retry_count=UploadJob.retry_count + 1,
+            )
         )
         if not result.rowcount:
             self.db.rollback()
@@ -428,26 +571,55 @@ class UploadJobRepository:
 
     def mark_processing(self, job: UploadJob) -> UploadJob:
         """작업을 PROCESSING 상태로 변경한다. (claim 미사용 경로 호환용)"""
-        job.status = UploadJobStatus.PROCESSING
-        job.started_at = datetime.now(timezone.utc)
-        job.processing_log = (job.processing_log or "") + ("START\\n")
-        job.error_message = None
+        result = self.db.execute(
+            update(UploadJob).where(
+                UploadJob.job_id == job.job_id,
+                UploadJob.status == UploadJobStatus.WAITING,
+                UploadJob.retry_count == job.retry_count,
+            ).values(
+                status=UploadJobStatus.PROCESSING,
+                started_at=datetime.now(timezone.utc),
+                completed_at=None,
+                error_message=None,
+                processing_log=func.coalesce(UploadJob.processing_log, "") + "START\\n",
+            )
+        )
+        if not result.rowcount:
+            self.db.rollback()
+            raise UploadClaimLost("Upload is no longer available to claim")
         with self._commit_keep_state():
             pass
         return job
 
-    def mark_completed(self, job: UploadJob, *, file_id: str) -> UploadJob | None:
+    def mark_completed(
+        self, job: UploadJob, *, file_id: str, awaiting_astro_observation: bool = False,
+    ) -> UploadJob | None:
         """
         작업을 COMPLETED로 변경한다.
 
         PROCESSING인 경우에만 성공하여 중복 완료를 방지한다.
         """
+        try:
+            self.require_current_claim(job.job_id, lock=True)
+        except UploadClaimLost:
+            self.db.rollback()
+            return None
         now = datetime.now(timezone.utc)
-        new_log = (job.processing_log or "") + "COMPLETED\\n"
+        new_log = job.processing_log or ""
+        storage_holds = ()
+        if job.service_name == "AstroJournal":
+            storage_holds = (_astro_storage_hold(file_id), _astro_storage_hold(file_id, restored=True))
+        # Runtime sessions disable autoflush. Persist plugin log and link/event
+        # writes under the current claim before transitioning away from PROCESSING.
+        self.db.flush()
+        if awaiting_astro_observation or any(marker in new_log for marker in storage_holds):
+            for marker in storage_holds:
+                new_log = new_log.replace(marker, "", 1)
+            new_log += _ASTRO_AWAITING_OBSERVATION
+        new_log += "COMPLETED\\n"
         result = self.db.execute(
             update(UploadJob)
-            .where(UploadJob.job_id == job.job_id)
-            .where(UploadJob.status == UploadJobStatus.PROCESSING)
+            .where(*self._claim_conditions(job.job_id))
             .values(
                 status=UploadJobStatus.COMPLETED,
                 file_id=file_id,
@@ -471,17 +643,91 @@ class UploadJobRepository:
         job.processing_log = new_log
         return job
 
-    def mark_failed(self, job: UploadJob, *, error_message: str) -> UploadJob | None:
+    def _pending_astro_observation(self, file_sha: str):
+        return (
+            UploadJob.file_id == file_sha,
+            UploadJob.service_name == "AstroJournal",
+            UploadJob.status == UploadJobStatus.COMPLETED,
+            UploadJob.processing_log.contains(_ASTRO_AWAITING_OBSERVATION, autoescape=True),
+        )
+
+    def has_pending_astro_observation(self, file_sha: str) -> bool:
+        # Evaluate all forms in one READ COMMITTED snapshot: completion can
+        # replace the staged marker while cleanup is checking protection.
+        return self.db.query(UploadJob.id).filter(
+            UploadJob.service_name == "AstroJournal",
+            or_(
+                and_(*self._pending_astro_observation(file_sha)),
+                and_(
+                    UploadJob.status.in_((UploadJobStatus.PROCESSING, UploadJobStatus.WAITING)),
+                    UploadJob.processing_log.contains(_astro_storage_hold(file_sha), autoescape=True),
+                ),
+                # Keep the existing tombstone policy: an old DELETE must
+                # not undo an already published restoration even if enrichment fails.
+                UploadJob.processing_log.contains(_astro_storage_hold(file_sha, restored=True), autoescape=True),
+            ),
+        ).first() is not None
+
+    def stage_astro_storage_hold(self, job: UploadJob, *, file_sha: str, restored: bool = False) -> None:
+        """Persist with file publication; caller owns the new or locked CommonFile row."""
+        self.require_current_claim(job.job_id, lock=True)
+        if job.service_name != "AstroJournal":
+            raise ValueError("Only AstroJournal uploads can stage an observation hold")
+        marker = _astro_storage_hold(file_sha, restored=restored)
+        log = job.processing_log or ""
+        if marker not in log:
+            job.processing_log = log + marker
+
+    @staticmethod
+    def has_staged_astro_storage_hold(job: UploadJob, *, file_sha: str, restored: bool = False) -> bool:
+        return (
+            job.service_name == "AstroJournal"
+            and _astro_storage_hold(file_sha, restored=restored) in (job.processing_log or "")
+        )
+
+    def consume_pending_astro_observation(self, *, file_sha: str, upload_job_id: str) -> bool:
+        """Validate one upload and consume only its hold in the caller's transaction."""
+        job = (
+            self.db.query(UploadJob)
+            .filter(
+                UploadJob.job_id == upload_job_id,
+                UploadJob.file_id == file_sha,
+                UploadJob.service_name == "AstroJournal",
+                UploadJob.status == UploadJobStatus.COMPLETED,
+            )
+            .populate_existing()
+            .with_for_update()
+            .one_or_none()
+        )
+        if job is None:
+            return False
+        log = job.processing_log or ""
+        if _ASTRO_AWAITING_OBSERVATION in log:
+            job.processing_log = log.replace(_ASTRO_AWAITING_OBSERVATION, _ASTRO_OBSERVATION_CREATED)
+        return True
+
+    def mark_failed(
+        self, job: UploadJob, *, error_message: str, pending_logs: list[str] | None = None,
+    ) -> UploadJob | None:
         """작업을 FAILED로 변경한다. PROCESSING인 경우만."""
+        try:
+            self.require_current_claim(job.job_id, lock=True)
+        except UploadClaimLost:
+            self.db.rollback()
+            return None
         now = datetime.now(timezone.utc)
-        current = self.get(job.job_id) or job
-        next_retry = (current.retry_count or 0) + 1
-        base_log = job.processing_log if job.processing_log else current.processing_log
-        new_log = (base_log or "") + f"FAILED: {error_message}\\n"
+        # Read persisted data, never replay an earlier attempt's ORM log snapshot.
+        with self.db.no_autoflush:
+            base_log, generation = self.db.query(UploadJob.processing_log, UploadJob.retry_count).filter(
+                *self._claim_conditions(job.job_id),
+            ).one()
+        next_retry = generation + 1
+        # Only new diagnostic lines from this attempt survive the rollback.
+        # Staged protection is not a diagnostic line and can only survive a commit.
+        new_log = (base_log or "") + "".join(pending_logs or ()) + f"FAILED: {error_message}\\n"
         result = self.db.execute(
             update(UploadJob)
-            .where(UploadJob.job_id == job.job_id)
-            .where(UploadJob.status == UploadJobStatus.PROCESSING)
+            .where(*self._claim_conditions(job.job_id))
             .values(
                 status=UploadJobStatus.FAILED,
                 retry_count=next_retry,
@@ -508,7 +754,13 @@ class UploadJobRepository:
 
         매 로그마다 commit/refresh 하지 않는다.
         """
-        job.processing_log = (job.processing_log or "") + (f"{message}\\n")
+        self._claim_conditions(job.job_id)
+        if not self._guarding_logs:
+            raise RuntimeError("Upload job logs require a guarded processing session")
+        line = f"{message}\\n"
+        job.processing_log = (job.processing_log or "") + line
+        if self._pending_logs is not None:
+            self._pending_logs.append(line)
         return job
 
     def count_by_status(self, status: str) -> int:

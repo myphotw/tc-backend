@@ -79,6 +79,35 @@ Monitor:
 - stop → `STOPPED`
 - heartbeat 60초 초과 → Dashboard `OFFLINE`
 
+PostgreSQL Upload Job lease는 Dashboard heartbeat와 별개다. 활성 선점의
+`job_id` / generation으로만 갱신하며, 백그라운드 갱신은 잠긴 Job을 건너뛴다.
+처리 트랜잭션은 Job row 잠금을 해제하기 전에 같은 트랜잭션에서 lease를 갱신한다.
+플러그인 경계에는 별도 Job UPDATE가 없다.
+
+- 시작 시와 Worker 루프의 `UPLOAD_STALE_RECOVERY_INTERVAL`(기본 30초)마다
+  `UPLOAD_JOB_STALE_SECONDS`(기본 300초)가 지난 선점을 회수한다.
+- 갱신 간격은 최대 10초이며 stale 기준과 무진행 허용 시간 각각의 1/3을 넘지 않는다.
+- `UPLOAD_JOB_NO_PROGRESS_TIMEOUT_SECONDS`(기본 1800초) 동안 media probe 완료 또는
+  플러그인 경계가 없으면 갱신을 중단한다. 정상 단일 단계가 이보다 오래 걸리는
+  환경은 이 값을 별도로 설정해야 한다. 종료된 프로세스는 갱신하지 않으며,
+  열린 DB 트랜잭션이 계속 잠금을 보유하면 회수는 잠금 해제까지 보류된다.
+
+AstroJournal 업로드는 incoming을 완료 커밋까지 보존한다. 원본을 최종 경로와
+같은 디렉터리의 `.astro-upload.tmp` 작업 파일에 복사하고, 크기와 SHA-256을
+검증한 뒤 현재 claim에서만 최종 경로로 교체한다. 같은 경로의 다음 시도는
+남은 작업 파일을 버리고, 완전한 최종 원본이 있으면 다시 복사하지 않는다.
+CommonFile·AstroJournal 링크·Job 보호가 이미 커밋된 선점은 재저장하지 않고
+메타데이터와 Vision Queue부터 이어간다.
+
+강제 종료 후 재시도되지 않은 작업 파일, 완료 커밋 후 정리되지 않은 incoming은
+자동 삭제 대상이 아니다. 조사 시 먼저 해당 UploadJob 상태와 최종 원본을 확인한다.
+기존 버전에서 이미 incoming을 잃은 업로드는 이 절차로 자동 복구되지 않는다.
+
+AstroJournal Reset은 DB 변경과 원본/파생 이미지 및 incoming 정리 요청을 먼저
+커밋한다. 응답의 삭제 개수는 요청 중 실제 삭제한 파일 수이며, 남은 정리 요청
+개수는 `pending_file_cleanup_count`와 `pending_incoming_cleanup_count`로 구분한다.
+Plate Solve Worker가 미완료 요청을 재시도하므로 Reset을 다시 호출할 필요는 없다.
+
 Version: `settings.VERSION` (`1.0.0`)
 
 ## VisionWorker

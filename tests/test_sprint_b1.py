@@ -16,7 +16,7 @@ from app.common.database import Base
 from app.common.models.file import CommonFile
 from app.common.models.file_service import CommonFileService
 from app.common.models.upload_job import UploadJob
-from app.common.repositories.upload_job_repository import UploadJobRepository
+from app.common.repositories.upload_job_repository import UploadClaim, UploadJobRepository
 from app.common.routers.capabilities import capabilities
 from app.common.routers.upload import (
     _idempotent_response,
@@ -274,7 +274,7 @@ class SprintB1Tests(unittest.TestCase):
             "load_plugins",
             return_value=Pipeline(),
         ):
-            background_worker.process_upload_job(self.session, job, worker_id="test")
+            background_worker.process_upload_job(self.session, job, claim=UploadClaim.from_job(job), worker_id="test")
         self.assertEqual(observed["service_name"], "AstroJournal")
 
     def test_capabilities_contract(self) -> None:

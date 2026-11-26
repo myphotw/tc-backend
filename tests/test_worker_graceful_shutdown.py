@@ -1,6 +1,7 @@
 """Local-only shutdown tests: real signals, SQLite state and mocked providers."""
 
 from datetime import datetime, timezone
+from http.client import RemoteDisconnected
 import importlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,18 +13,20 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.common.model_registry import Base
 from app.common.models.change_event import CommonChangeEvent
+from app.common.models.api_usage import CommonApiUsage
 from app.common.models.file import CommonFile
 from app.common.models.file_service import CommonFileService
 from app.common.models.upload_job import UploadJob
 from app.common.models.vision_job import CommonVisionJob
 from app.common.repositories.upload_job_repository import UploadJobRepository
 from app.common.repositories.api_usage_repository import ApiUsageLimitExceeded
+from app.common.services.api_clients.astrometry import AstrometryProviderWorkNotFound
 from app.astrojournal.models.observation_record import ObservationRecord
 from app.astrojournal.models.plate_solve_job import AstroPlateSolveJob
 from app.astrojournal.services.plate_solve_queue_service import PlateSolveQueueService
@@ -76,6 +79,9 @@ def test_worker_finishes_current_call_then_stops_without_another_claim(
     monkeypatch.setattr(module, "WorkerMonitor", lambda *_: monitor)
     if hasattr(module, "_recover_stale"):
         monkeypatch.setattr(module, "_recover_stale", lambda **_: 0)
+    if module is plate_solve_worker:
+        monkeypatch.setattr(module, "_retry_pending_cleanup", lambda *_, **__: 0)
+        monkeypatch.setattr(module, "_retry_pending_reset_incoming", lambda *_, **__: "")
     session = MagicMock()
     if module is vision_worker:
         monkeypatch.setattr(module, "SessionLocal", lambda: session)
@@ -104,6 +110,9 @@ def test_idle_worker_wait_is_interruptible(module_name, process_name, monkeypatc
     monkeypatch.setattr(module, "WorkerMonitor", lambda *_: monitor)
     if hasattr(module, "_recover_stale"):
         monkeypatch.setattr(module, "_recover_stale", lambda **_: 0)
+    if module is plate_solve_worker:
+        monkeypatch.setattr(module, "_retry_pending_cleanup", lambda *_, **__: 0)
+        monkeypatch.setattr(module, "_retry_pending_reset_incoming", lambda *_, **__: "")
     if module is vision_worker:
         monkeypatch.setattr(module, "SessionLocal", MagicMock())
     requester = []
@@ -211,11 +220,11 @@ def test_upload_finishes_commit_or_existing_failure_and_closes_sessions(sessions
         opened.append(db)
         return db
 
-    def pipeline(db, job, **kwargs):
+    def pipeline(db, job, *, claim, **kwargs):
         stopping.request()
         if fail:
             raise RuntimeError("pipeline failure")
-        UploadJobRepository(db).mark_completed(job, file_id="a" * 64)
+        UploadJobRepository(db, claim=claim).mark_completed(job, file_id="a" * 64)
 
     with patch.object(background_worker, "SessionLocal", factory), patch.object(
         background_worker, "process_upload_job", side_effect=pipeline
@@ -416,6 +425,55 @@ def test_plate_shutdown_boundaries_preserve_ids_and_resume_without_submit(
     assert "close" in calls
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("stage", ["during_reserve", "after_commit"])
+def test_plate_shutdown_during_quota_reservation_prevents_new_submit(
+    sessions, plate_job, replacement, stage, monkeypatch,
+):
+    stopping = WorkerShutdown()
+    client = MagicMock()
+    if replacement:
+        with sessions() as db:
+            db.get(AstroPlateSolveJob, plate_job).provider_job_id = 42
+            db.commit()
+        client.get_job_status.side_effect = AstrometryProviderWorkNotFound(resource="job", provider_id=42)
+
+    if stage == "during_reserve":
+        def after_sql(conn, cursor, statement, parameters, context, many):
+            if statement.startswith("UPDATE common_api_usage"):
+                stopping.request()
+
+        engine = sessions.kw["bind"]
+        event.listen(engine, "after_cursor_execute", after_sql)
+    else:
+        reserve = plate_solve_worker._reserve_submit_usage
+
+        def after_commit(*args):
+            reserve(*args)
+            stopping.request()
+
+        monkeypatch.setattr(plate_solve_worker, "_reserve_submit_usage", after_commit)
+    try:
+        assert plate_solve_worker.process_next_plate_solve_job(
+            session_factory=sessions, client_factory=lambda **_: client, api_key="test",
+            shutdown=stopping,
+        )
+    finally:
+        if stage == "during_reserve":
+            event.remove(engine, "after_cursor_execute", after_sql)
+    client.submit.assert_not_called()
+    assert stopping.requested
+    with sessions() as db:
+        job = db.get(AstroPlateSolveJob, plate_job)
+        assert job.status == "WAITING" and job.worker_id is None
+        assert job.provider_job_id == (42 if replacement else None)
+        usage = db.query(CommonApiUsage).one_or_none()
+        if stage == "during_reserve":
+            assert usage is None
+        else:
+            assert usage.used_unit == 1
+
+
 def test_plate_stop_during_claim_returns_saved_job_without_api_calls(sessions, plate_job):
     stopping = WorkerShutdown()
     with sessions() as db:
@@ -455,15 +513,72 @@ def test_plate_shutdown_does_not_release_a_lease_taken_by_another_worker(session
         return result
 
     with patch.object(plate_solve_worker, "_load_work", side_effect=lost):
-        with pytest.raises(RuntimeError, match="lease was lost"):
+        with pytest.raises(plate_solve_worker.PlateSolveDrainError, match="depends on lease expiry") as exc:
             plate_solve_worker.process_next_plate_solve_job(
                 session_factory=sessions, client_factory=MagicMock(),
                 api_key="test", shutdown=stopping, worker_id="old-owner",
             )
+    assert str(exc.value.__cause__) == "Plate Solve job lease was lost"
     with sessions() as db:
         job = db.get(AstroPlateSolveJob, plate_job)
         assert job.status == "PROCESSING" and job.worker_id == "new-owner"
         assert job.lease_expires_at is not None
+
+
+@pytest.mark.parametrize("transient", [False, True])
+def test_plate_worker_drain_commit_failure_is_not_reported_as_success(
+    sessions, plate_job, monkeypatch, caplog, transient,
+):
+    stopping, monitor = WorkerShutdown(), MagicMock()
+    run_job = plate_solve_worker.process_next_plate_solve_job
+    load = plate_solve_worker._load_work
+    requeue = PlateSolveQueueService.requeue_transient
+
+    def request_during_load(*args, **kwargs):
+        result = load(*args, **kwargs)
+        stopping.request()
+        return result
+
+    def failed_commit_after_return(service, **kwargs):
+        def fail(_):
+            raise RuntimeError("return commit failed")
+
+        event.listen(service.db, "before_commit", fail, once=True)
+        return requeue(service, **kwargs)
+
+    monkeypatch.setattr(plate_solve_worker, "initialize_database", lambda: None)
+    monkeypatch.setattr(plate_solve_worker, "WorkerMonitor", lambda *_: monitor)
+    monkeypatch.setattr(plate_solve_worker, "_retry_pending_cleanup", lambda *_, **__: 0)
+    monkeypatch.setattr(plate_solve_worker, "_retry_pending_reset_incoming", lambda *_, **__: "")
+    client = MagicMock()
+    if transient:
+        with sessions() as db:
+            db.get(AstroPlateSolveJob, plate_job).provider_job_id = 42
+            db.commit()
+
+        def request_during_provider_call(**_):
+            stopping.request()
+            raise RemoteDisconnected("transient disconnect")
+
+        client.get_job_status.side_effect = request_during_provider_call
+    else:
+        monkeypatch.setattr(plate_solve_worker, "_load_work", request_during_load)
+    monkeypatch.setattr(PlateSolveQueueService, "requeue_transient", failed_commit_after_return)
+    monkeypatch.setattr(
+        plate_solve_worker, "process_next_plate_solve_job",
+        lambda **kwargs: run_job(
+            session_factory=sessions, client_factory=lambda **_: client, api_key="test", **kwargs,
+        ),
+    )
+    with caplog.at_level("INFO"), pytest.raises(plate_solve_worker.PlateSolveDrainError):
+        plate_solve_worker.run_worker(shutdown=stopping)
+    assert "Plate Solve shutdown failed" in caplog.text
+    assert "depends on lease expiry" in caplog.text
+    assert "shutdown complete" not in caplog.text
+    monitor.stop.assert_called_once()
+    with sessions() as db:
+        job = db.get(AstroPlateSolveJob, plate_job)
+        assert job.status == "PROCESSING" and job.worker_id and job.lease_expires_at
 
 
 def test_monitor_stop_is_idempotent_and_clears_current_job(sessions):

@@ -2,10 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 
 from fastapi import HTTPException, status
+from sqlalchemy import tuple_
 from sqlalchemy.orm import Session
 
+from app.astrojournal.models.file_cleanup_request import AstroFileCleanupRequest
+from app.astrojournal.models.incoming_cleanup_request import AstroIncomingCleanupRequest
 from app.astrojournal.models.observation_record import ObservationRecord
 from app.astrojournal.models.plate_solve_job import AstroPlateSolveJob
 from app.astrojournal.repositories.plate_solve_job_repository import PlateSolveJobStatus
@@ -28,6 +32,9 @@ from app.common.repositories.change_event_repository import (
 from app.common.repositories.upload_job_repository import UploadJobStatus
 from app.common.repositories.vision_job_repository import VisionJobStatus
 from app.common.services.storage_service import AssetDeleteStatus, StorageService
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -133,15 +140,8 @@ class AstroJournalResetService:
                 synchronize_session=False,
             )
 
-            self._delete_upload_incoming_assets()
-            asset_cleanup = self.cleanup_service.delete_reset_assets(
-                astro_only_files
-            )
-            if not asset_cleanup.succeeded:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail={"code": "ASTROJOURNAL_RESET_CLEANUP_FAILED"},
-                )
+            file_requests = self.cleanup_service.stage_reset_file_cleanup(astro_only_files)
+            incoming_requests = self._stage_upload_incoming_cleanup()
 
             deleted_observation_count = (
                 self.db.query(ObservationRecord)
@@ -165,30 +165,30 @@ class AstroJournalResetService:
                 operation=ChangeOperation.UPDATE,
                 revision=None,
             )
+            reset_event_cursor = int(event.id)
             self.db.commit()
-            self.db.expire_all()
-            return AstroJournalResetExecuteResponse(
-                reset_completed=True,
-                deleted_observation_record_count=int(
-                    deleted_observation_count or 0
-                ),
-                removed_astro_file_link_count=removed_links,
-                tombstoned_common_file_count=len(scope.astro_only_file_ids),
-                preserved_shared_file_count=len(scope.shared_file_ids),
-                deleted_upload_job_count=int(deleted_upload_count or 0),
-                deleted_original_count=asset_cleanup.deleted_original_count,
-                deleted_preview_count=asset_cleanup.deleted_preview_count,
-                deleted_thumbnail_count=asset_cleanup.deleted_thumbnail_count,
-                deleted_plate_solve_result_count=0,
-                deleted_photo_object_count=0,
-                reset_event_cursor=int(event.id),
-            )
-        except HTTPException:
-            self.db.rollback()
-            raise
         except Exception:
             self.db.rollback()
             raise
+
+        self.db.expire_all()
+        deleted, pending_files, pending_incoming = self._finish_committed_cleanup(file_requests, incoming_requests)
+        return AstroJournalResetExecuteResponse(
+            reset_completed=True,
+            deleted_observation_record_count=int(deleted_observation_count or 0),
+            removed_astro_file_link_count=removed_links,
+            tombstoned_common_file_count=len(scope.astro_only_file_ids),
+            preserved_shared_file_count=len(scope.shared_file_ids),
+            deleted_upload_job_count=int(deleted_upload_count or 0),
+            deleted_original_count=deleted["original"],
+            deleted_preview_count=deleted["preview"],
+            deleted_thumbnail_count=deleted["thumb"],
+            deleted_plate_solve_result_count=0,
+            deleted_photo_object_count=0,
+            reset_event_cursor=reset_event_cursor,
+            pending_file_cleanup_count=pending_files,
+            pending_incoming_cleanup_count=pending_incoming,
+        )
 
     def _scope(self) -> ResetScope:
         linked_ids = {
@@ -255,6 +255,8 @@ class AstroJournalResetService:
             (
                 self.db.query(CommonFile)
                 .filter(CommonFile.id.in_(scope.target_file_ids))
+                .order_by(CommonFile.id.asc())
+                .populate_existing()
                 .with_for_update()
                 .all()
             )
@@ -311,14 +313,48 @@ class AstroJournalResetService:
             AstroPlateSolveJob.status == PlateSolveJobStatus.PROCESSING
         )
 
-    def _delete_upload_incoming_assets(self) -> None:
-        for job in self._upload_jobs().all():
-            result = self.storage_service.delete_incoming_asset(job.incoming_path)
-            if result not in {
-                AssetDeleteStatus.DELETED,
-                AssetDeleteStatus.ALREADY_ABSENT,
-            }:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail={"code": "ASTROJOURNAL_RESET_CLEANUP_FAILED"},
+    def _stage_upload_incoming_cleanup(self) -> list[str]:
+        jobs = self._upload_jobs().with_entities(UploadJob.job_id, UploadJob.incoming_path).all()
+        self.db.add_all([
+            AstroIncomingCleanupRequest(upload_job_id=job_id, incoming_path=path)
+            for job_id, path in jobs
+        ])
+        return [job_id for job_id, _ in jobs]
+
+    def _finish_committed_cleanup(
+        self, file_requests: list[tuple[int, str]], incoming_requests: list[str],
+    ) -> tuple[dict[str, int], int, int]:
+        """Keep normal inline cleanup/counts; on failure the worker can retry committed requests."""
+        deleted = dict.fromkeys(("original", "preview", "thumb"), 0)
+        for file_id, token in file_requests:
+            try:
+                result = self.cleanup_service.process_cleanup_request(file_id=file_id, token=token)
+                if result is not None:
+                    for kind in deleted:
+                        deleted[kind] += result.asset_results.get(kind) == AssetDeleteStatus.DELETED
+            except Exception:
+                self.db.rollback()
+                logger.exception("Committed AstroJournal Reset file cleanup deferred file_id=%s", file_id)
+        for job_id in incoming_requests:
+            try:
+                self.cleanup_service.process_reset_incoming_cleanup(
+                    upload_job_id=job_id, storage_service=self.storage_service,
                 )
+            except Exception:
+                self.db.rollback()
+                logger.exception("Committed AstroJournal Reset incoming cleanup deferred job_id=%s", job_id)
+
+        pending_files, pending_incoming = len(file_requests), len(incoming_requests)
+        try:
+            if file_requests:
+                pending_files = self.db.query(AstroFileCleanupRequest).filter(tuple_(
+                    AstroFileCleanupRequest.common_file_id, AstroFileCleanupRequest.token,
+                ).in_(file_requests)).count()
+            if incoming_requests:
+                pending_incoming = self.db.query(AstroIncomingCleanupRequest).filter(
+                    AstroIncomingCleanupRequest.upload_job_id.in_(incoming_requests),
+                ).count()
+        except Exception:
+            self.db.rollback()
+            logger.exception("Could not count deferred cleanup after committed AstroJournal Reset")
+        return deleted, pending_files, pending_incoming

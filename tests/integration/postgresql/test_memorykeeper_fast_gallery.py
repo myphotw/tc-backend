@@ -18,13 +18,12 @@ from app.memorykeeper.repositories.fast_gallery_repository import (
     MemoryKeeperFastGalleryRepository,
 )
 from app.memorykeeper.services.fast_gallery_service import MemoryKeeperFastGalleryService
-from scripts.db_migrate import run_stamp_baseline, run_upgrade
+from scripts.db_migrate import build_alembic_config, run_stamp_baseline, run_upgrade, script_head
 from tests.integration.postgresql.support import create_legacy_schema, run_with_engine_patch
 
 
 pytestmark = pytest.mark.postgresql_integration
 
-HEAD_REVISION = "20261012_0009"
 FAST_GALLERY_INDEX = "ix_memorykeeper_file_states_effective_capture_desc"
 
 
@@ -103,7 +102,7 @@ def test_fast_gallery_migration_creates_partial_keyset_index(
         ).scalar_one()
         connection.rollback()
     assert "effective_capture_datetime" in predicate
-    assert revision == HEAD_REVISION
+    assert revision == script_head(build_alembic_config())
 
 
 def test_fast_gallery_keyset_uses_generated_capture_projection(

@@ -92,7 +92,7 @@ def main() -> int:
     from app.common.database import SessionLocal
     from app.common.models.file import CommonFile
     from app.common.models.upload_job import UploadJob
-    from app.common.repositories.upload_job_repository import UploadJobRepository
+    from app.common.repositories.upload_job_repository import UploadClaim, UploadJobRepository
     from worker.background_worker import process_upload_job
     from worker.vision_worker import process_vision_job
     from app.common.models.vision_job import CommonVisionJob
@@ -139,7 +139,7 @@ def main() -> int:
         )
         if job is not None:
             UploadJobRepository(db).mark_processing(job)
-            process_upload_job(db, job)
+            process_upload_job(db, job, claim=UploadClaim.from_job(job))
     except Exception as exc:
         report["notes"].append(f"Worker process A failed: {exc}")
         db.rollback()
@@ -189,7 +189,7 @@ def main() -> int:
             job = db.query(UploadJob).filter(UploadJob.job_id == b_jobs[0]).first()
             if job is not None and job.status == "WAITING":
                 UploadJobRepository(db).mark_processing(job)
-                process_upload_job(db, job)
+                process_upload_job(db, job, claim=UploadClaim.from_job(job))
     except Exception as exc:
         report["notes"].append(f"Worker process B[0] failed: {exc}")
         db.rollback()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.astrojournal.services.gallery_visibility_service import AstroGalleryVisibilityService
+from app.astrojournal.services.reset_guard import acquire_astrojournal_reset_lock
 
 from app.common.models.file import CommonFile
 from app.common.models.file_metadata import CommonFileMetadata
@@ -8,6 +9,7 @@ from app.common.models.file_service import CommonFileService
 from app.common.models.file_tag import CommonFileTag
 from app.common.models.upload_job import UploadSourceType
 from app.common.repositories.file_service_repository import FileServiceRepository
+from app.common.repositories.upload_job_repository import UploadJobRepository
 from app.common.repositories.vision_job_repository import (
     VisionJobRepository,
     VisionJobStatus,
@@ -57,11 +59,19 @@ class HashPlugin(BasePlugin):
                 message="The client SHA-256 does not match the uploaded content.",
             )
 
+        service_name = context.service_name or "MemoryKeeper"
+        astro_reuse = service_name == "AstroJournal"
+        if astro_reuse:
+            acquire_astrojournal_reset_lock(context.db, exclusive=False)
         acquire_upload_sha_transaction_lock(context.db, context.file_id)
+        if astro_reuse:
+            UploadJobRepository(context.db, claim=context.upload_claim).require_current_claim(context.job.job_id)
 
         existing = (
             context.db.query(CommonFile)
             .filter(CommonFile.file_id == context.file_id)
+            .populate_existing()
+            .with_for_update()
             .first()
         )
         context.log("DUPLICATE_CHECK_COMPLETE")
@@ -75,7 +85,22 @@ class HashPlugin(BasePlugin):
                 context.restore_deleted_common_file = True
                 context.log("DELETED_FILE_REUPLOAD")
                 return
-            service_name = context.service_name or "MemoryKeeper"
+            original = None
+            if astro_reuse:
+                original = (
+                    context.storage_service.resolve_storage_path(existing.original_path)
+                    if existing.original_path else None
+                )
+                if original is None or not original.is_file():
+                    raise FileNotFoundError(
+                        f"AstroJournal reuse source is missing: common_file_id={existing.id}"
+                    )
+                if not context.storage_service.original_matches_upload(
+                    original, file_id=context.file_id, file_size=context.file_size,
+                ):
+                    # Do not overwrite a live, referenced asset or discard
+                    # the incoming copy when the duplicate cannot be verified.
+                    raise IOError(f"AstroJournal reuse source is corrupt: common_file_id={existing.id}")
             if mobile_memorykeeper and self._has_service_link(
                 context,
                 file_id=existing.id,
@@ -114,7 +139,8 @@ class HashPlugin(BasePlugin):
                     )
                 if service_name == "AstroJournal" and link_created:
                     AstroGalleryVisibilityService(context.db).notify_for_files([existing.id])
-                context.db.commit()
+                if not astro_reuse:
+                    context.db.commit()
             except Exception:
                 context.db.rollback()
                 raise
@@ -122,7 +148,33 @@ class HashPlugin(BasePlugin):
             context.common_file = existing
             context.file_service_link = link
             context.memorykeeper_state = state
-            context.storage_service.delete_incoming(context.job.incoming_path)
+            if astro_reuse:
+                restored = UploadJobRepository.has_staged_astro_storage_hold(
+                    context.job, file_sha=context.file_id, restored=True,
+                )
+                if restored or UploadJobRepository.has_staged_astro_storage_hold(context.job, file_sha=context.file_id):
+                    # This same job committed publication before interruption.
+                    # Continue enrichment/queueing rather than finishing as a duplicate.
+                    context.original_path = context.storage_path = original
+                    context.preview_path = (
+                        context.storage_service.resolve_storage_path(existing.preview_path)
+                        if existing.preview_path else None
+                    )
+                    context.thumb_path = (
+                        context.storage_service.resolve_storage_path(existing.thumb_path)
+                        if existing.thumb_path else None
+                    )
+                    context.width, context.height = existing.width, existing.height
+                    context.restore_deleted_common_file = restored
+                    context.plugin_enabled.update({"PreviewPlugin": False, "StoragePlugin": False})
+                    context.log("ASTRO_STORAGE_RESUMED")
+                    context.log("LINK_CREATED" if link_created else "LINK_EXISTS")
+                    return
+            if not astro_reuse:
+                context.storage_service.delete_incoming(context.job.incoming_path)
+            # Keep the file lock and incoming bytes until the worker commits
+            # the upload completion and its observation hold together.
+            context.astro_reused_upload = astro_reuse
             context.stop_pipeline = True
             context.log("DUPLICATE_FOUND")
             context.log(

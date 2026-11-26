@@ -14,6 +14,7 @@ from scripts.db_migrate import (
     build_alembic_config,
     run_stamp_baseline,
     run_upgrade,
+    script_head,
     verify_ownership_boundary,
 )
 from tests.integration.postgresql.support import (
@@ -23,9 +24,6 @@ from tests.integration.postgresql.support import (
 
 
 pytestmark = pytest.mark.postgresql_integration
-
-HEAD_REVISION = "20261012_0009"
-
 
 def test_capture_date_expand_upgrade_generated_values_and_downgrade(
     postgresql_engine: Engine,
@@ -132,7 +130,7 @@ def test_capture_date_expand_upgrade_generated_values_and_downgrade(
         revision = connection.execute(
             text("SELECT version_num FROM public.alembic_version")
         ).scalar_one()
-        assert revision == HEAD_REVISION
+        assert revision == script_head(build_alembic_config())
         connection.rollback()
 
     with Session(postgresql_engine) as session:
