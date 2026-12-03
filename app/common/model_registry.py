@@ -25,6 +25,8 @@ from app.memorykeeper.models import place as _place
 from app.memorykeeper.models import tag as _tag
 from app.memorykeeper.models import tag_canonical_override as _tag_canonical_override
 from app.astrojournal.models import equipment as _astro_equipment
+from app.astrojournal.models import equipment_filter as _astro_equipment_filter
+from app.astrojournal.models import external_filter as _astro_external_filter
 from app.astrojournal.models import file_cleanup_request as _astro_file_cleanup_request
 from app.astrojournal.models import incoming_cleanup_request as _astro_incoming_cleanup_request
 from app.astrojournal.models import catalog_favorite as _astro_catalog_favorite

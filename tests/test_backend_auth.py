@@ -180,6 +180,72 @@ class BackendAuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.headers["www-authenticate"], "Bearer")
 
+    def test_external_filter_routes_require_the_same_bearer_auth(self) -> None:
+        collection = "/api/astro/external-filters"
+        item = collection + "/39cdd94d-9147-4898-b784-632fcde17533"
+        for method, path, body in (
+            ("get", collection, b""),
+            ("post", collection, b'{"filter_type":"IR-cut","product_name":"test"}'),
+            ("get", item, b""),
+            ("patch", item, b'{"expected_revision":1,"product_name":"test"}'),
+            ("delete", item + "?expected_revision=1", b""),
+        ):
+            with self.subTest(method=method, path=path):
+                response = request_app(method, path, headers={"Content-Type": "application/json"}, body=body)
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.headers["www-authenticate"], "Bearer")
+
+    def test_external_filter_http_contract_with_an_isolated_sqlite_database(self) -> None:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        from sqlalchemy.pool import StaticPool
+
+        from app.common.database import get_db
+        from app.common.model_registry import Base
+
+        engine = create_engine(
+            "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+        )
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+
+        def isolated_db():
+            with Session(engine) as db:
+                yield db
+
+        headers = {
+            "Authorization": "Bearer test-only-backend-token",
+            "Content-Type": "application/json",
+        }
+
+        def request(method, path, payload=None):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
+            return request_app(method, path, headers=headers, body=body)
+
+        collection = "/api/astro/external-filters"
+        with patch.dict(app.dependency_overrides, {get_db: isolated_db}):
+            self.assertEqual(request("post", collection, {"filter_type": "SHO", "product_name": "test"}).status_code, 422)
+            response = request("post", collection, {"filter_type": "Hα/OIII", "product_name": "  제품  "})
+            self.assertEqual(response.status_code, 201)
+            created = response.json()
+            self.assertEqual((created["filter_type"], created["product_name"], created["revision"]), ("Hα/OIII", "제품", 1))
+            item = f"{collection}/{created['id']}"
+            self.assertEqual(request("get", collection).json(), [created])
+            self.assertEqual(request("get", item).json(), created)
+
+            response = request("patch", item, {"expected_revision": 1, "product_name": "updated"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["revision"], 2)
+            stale = request("delete", item + "?expected_revision=1")
+            self.assertEqual(stale.status_code, 409)
+            self.assertEqual(stale.json()["detail"]["current_revision"], 2)
+            deleted = request("delete", item + "?expected_revision=2")
+            self.assertEqual(deleted.status_code, 200)
+            self.assertEqual(deleted.json()["external_filter_id"], created["id"])
+            self.assertTrue(deleted.json()["deleted"])
+            self.assertEqual(request("get", item).status_code, 404)
+            self.assertEqual(request("get", collection).json(), [])
+
     def test_public_health_and_db_test_do_not_require_auth(self) -> None:
         health = request_app("get", "/health")
         connection = MagicMock()

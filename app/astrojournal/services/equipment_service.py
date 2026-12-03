@@ -20,6 +20,7 @@ from app.astrojournal.schemas.equipment import (
     EyepieceResponse,
     EyepieceWrite,
 )
+from app.astrojournal.services.equipment_filter_service import EquipmentFilterService
 from app.common.repositories.change_event_repository import (
     ChangeEventRepository,
     ChangeOperation,
@@ -183,6 +184,7 @@ class EquipmentService:
                 self._revision_conflict(equipment, expected_revision)
 
             changed_at = datetime.now(timezone.utc)
+            EquipmentFilterService(self.db).tombstone_for_equipment(equipment.id, changed_at)
             for site in self.sites.active_sites_using_equipment(equipment.id):
                 site.default_equipment_id = None
                 site.revision += 1
