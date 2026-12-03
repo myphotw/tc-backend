@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from app.astrojournal.schemas.capture_filter_snapshot import CaptureFilterSnapshots
 from app.common.schemas.external_api import PlateSolveResult
 
 
@@ -23,6 +24,7 @@ class AstroGalleryItem(BaseModel):
     equipment_deleted: bool | None = None
     integration_seconds: int | None = None
     address: str | None = None
+    capture_filters: CaptureFilterSnapshots | None = None
     memo: str | None = None
     favorite: bool
     representative: bool

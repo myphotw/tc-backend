@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
+from app.astrojournal.schemas.capture_filter_snapshot import CaptureFilterSnapshots
 from app.common.schemas.external_api import PlateSolveResult
 
 
@@ -22,6 +23,7 @@ class ObservationRecordCreate(BaseModel):
     equipment_name_snapshot: str | None = Field(default=None, max_length=200)
     integration_seconds: StrictInt | None = Field(default=None, ge=0)
     address: str | None = Field(default=None, max_length=500)
+    capture_filters: CaptureFilterSnapshots | None = None
     memo: str | None = None
     favorite: bool = False
     representative: bool = False
@@ -40,6 +42,7 @@ class ObservationRecordUpdate(BaseModel):
     equipment_name_snapshot: str | None = Field(default=None, max_length=200)
     integration_seconds: StrictInt | None = Field(default=None, ge=0)
     address: str | None = Field(default=None, max_length=500)
+    capture_filters: CaptureFilterSnapshots | None = None
     memo: str | None = None
     favorite: bool | None = None
     representative: bool | None = None
@@ -71,6 +74,7 @@ class ObservationRecordResponse(BaseModel):
     equipment_name_snapshot: str | None
     integration_seconds: int | None
     address: str | None
+    capture_filters: CaptureFilterSnapshots | None = None
     memo: str | None
     favorite: bool
     representative: bool

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func, text
 
 from app.common.model_base import Base
@@ -90,6 +91,11 @@ class ObservationRecord(Base):
     )
     address = Column(
         String(500),
+        nullable=True,
+        info=migration_managed_schema_info(),
+    )
+    capture_filters = Column(
+        JSON(none_as_null=True).with_variant(JSONB(none_as_null=True), "postgresql"),
         nullable=True,
         info=migration_managed_schema_info(),
     )

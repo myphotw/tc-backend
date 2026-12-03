@@ -92,6 +92,7 @@ class AstroGalleryService:
             ),
             integration_seconds=record.integration_seconds,
             address=record.address,
+            capture_filters=record.capture_filters,
             memo=record.memo,
             favorite=bool(record.favorite),
             representative=bool(record.representative),
