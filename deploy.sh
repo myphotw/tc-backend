@@ -6,8 +6,6 @@ PROJECT_NAME="tc-backend"
 MAIN_BRANCH="main"
 BACKEND_SERVICE="backend"
 WORKER_SERVICE="upload-worker"
-BACKEND_CONTAINER="tc-backend-backend-1"
-WORKER_CONTAINER="tc-backend-upload-worker-1"
 POSTGRES_CONTAINER="postgres"
 BACKEND_IMAGE="tc-backend-backend:latest"
 WORKER_IMAGE="tc-backend-upload-worker:latest"
@@ -35,24 +33,46 @@ compose() {
     "$@"
 }
 
+service_container_id() {
+  if ! service_ids=$(compose ps -q "$1"); then
+    echo "Cannot query Compose container IDs for service '$1'." >&2
+    return 1
+  fi
+  service_id_count=$(printf '%s\n' "$service_ids" | awk '{ count += NF } END { print count + 0 }')
+  if [ "$service_id_count" -ne 1 ]; then
+    echo "Expected exactly one container ID for Compose service '$1', found $service_id_count." >&2
+    return 1
+  fi
+  printf '%s\n' "$service_ids" | awk 'NF { print $1 }'
+}
+
 container_health() {
-  sudo docker inspect \
+  sudo docker inspect --type container \
     --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
     "$1"
 }
 
 require_container_ready() {
-  container_name=$1
-  health=$(container_health "$container_name")
+  container_ref=$1
+  container_label=${2:-$container_ref}
+  if ! health=$(container_health "$container_ref"); then
+    echo "Cannot inspect container for '$container_label' ($container_ref)." >&2
+    return 1
+  fi
   case "$health" in
     healthy|running)
-      echo "READY: $container_name ($health)"
+      echo "READY: $container_label ($health)"
       ;;
     *)
-      echo "NOT READY: $container_name ($health)" >&2
+      echo "NOT READY: $container_label ($health)" >&2
       return 1
       ;;
   esac
+}
+
+require_service_ready() {
+  ready_container_id=$(service_container_id "$1") || return 1
+  require_container_ready "$ready_container_id" "$1"
 }
 
 restore_previous_images() {
@@ -65,7 +85,9 @@ restore_previous_images() {
     --force-recreate \
     --wait \
     --wait-timeout 120 \
-    "$BACKEND_SERVICE" "$WORKER_SERVICE"
+    "$BACKEND_SERVICE" "$WORKER_SERVICE" || return 1
+  require_service_ready "$BACKEND_SERVICE" &&
+    require_service_ready "$WORKER_SERVICE"
 }
 
 cd "$SCRIPT_DIR"
@@ -104,8 +126,8 @@ compose config --quiet
 
 ENV_HASH_BEFORE=$(sha256sum "$ENV_FILE" | awk '{print $1}')
 
-require_container_ready "$BACKEND_CONTAINER"
-require_container_ready "$WORKER_CONTAINER"
+require_service_ready "$BACKEND_SERVICE"
+require_service_ready "$WORKER_SERVICE"
 require_container_ready "$POSTGRES_CONTAINER"
 sudo docker exec "$POSTGRES_CONTAINER" pg_isready -q
 echo "READY: PostgreSQL accepts connections"
@@ -144,8 +166,10 @@ DEPLOY_COMMIT=$(git rev-parse HEAD)
 DEPLOY_SHORT=$(git rev-parse --short=7 HEAD)
 DEPLOY_STAMP=$(date +%Y%m%d-%H%M%S)
 
-OLD_BACKEND_IMAGE_ID=$(sudo docker inspect --format '{{.Image}}' "$BACKEND_CONTAINER")
-OLD_WORKER_IMAGE_ID=$(sudo docker inspect --format '{{.Image}}' "$WORKER_CONTAINER")
+BACKEND_CONTAINER_ID=$(service_container_id "$BACKEND_SERVICE")
+WORKER_CONTAINER_ID=$(service_container_id "$WORKER_SERVICE")
+OLD_BACKEND_IMAGE_ID=$(sudo docker inspect --type container --format '{{.Image}}' "$BACKEND_CONTAINER_ID")
+OLD_WORKER_IMAGE_ID=$(sudo docker inspect --type container --format '{{.Image}}' "$WORKER_CONTAINER_ID")
 
 sudo docker tag "$OLD_BACKEND_IMAGE_ID" "tc-backend-backend:rollback-$DEPLOY_STAMP"
 sudo docker tag "$OLD_WORKER_IMAGE_ID" "tc-backend-upload-worker:rollback-$DEPLOY_STAMP"
@@ -202,8 +226,8 @@ if ! compose up -d \
   exit 1
 fi
 
-if ! require_container_ready "$BACKEND_CONTAINER" || \
-   ! require_container_ready "$WORKER_CONTAINER" || \
+if ! require_service_ready "$BACKEND_SERVICE" || \
+   ! require_service_ready "$WORKER_SERVICE" || \
    ! require_container_ready "$POSTGRES_CONTAINER" || \
    ! sudo docker exec "$POSTGRES_CONTAINER" pg_isready -q; then
   echo "Post-deployment verification failed." >&2
