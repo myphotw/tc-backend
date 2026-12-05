@@ -145,6 +145,10 @@ def map_standing(row, selected_glkey):
         raise KblMappingError("standing season does not match selected season")
     _present(row, "contiWin", "contiLoss", "winDiff", "tname", "tnameF",
              "hwin", "hloss", "awin", "aloss", "lastRecord")
+    last_record = row["lastRecord"]
+    if last_record is not None and not isinstance(last_record, str):
+        if not isinstance(last_record, list) or any(type(value) is not int for value in last_record):
+            raise KblMappingError("invalid lastRecord")
     win_diff = row["winDiff"]
     if win_diff is None or win_diff == "":
         win_diff = None
@@ -166,5 +170,5 @@ def map_standing(row, selected_glkey):
         team_name=_text(row, "tname"), team_full_name=_text(row, "tnameF"),
         home_win=_integer(row, "hwin"), home_loss=_integer(row, "hloss"),
         away_win=_integer(row, "awin"), away_loss=_integer(row, "aloss"),
-        last_record=_text(row, "lastRecord"), raw=row,
+        last_record=last_record, raw=row,
     )

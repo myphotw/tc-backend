@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, computed_field
+from pydantic import BaseModel, ConfigDict, StrictInt, computed_field
 
 
 class RowResponse(BaseModel):
@@ -66,7 +66,7 @@ class StandingResponse(RowResponse):
     home_loss: int | None
     away_win: int | None
     away_loss: int | None
-    last_record: str | None
+    last_record: list[StrictInt] | str | None
     fetched_at: datetime
 
     @computed_field

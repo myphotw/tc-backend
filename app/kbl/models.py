@@ -85,7 +85,7 @@ class KblStanding(Base):
     home_loss = Column(Integer)
     away_win = Column(Integer)
     away_loss = Column(Integer)
-    last_record = Column(Text)
+    last_record = Column(json_document())
     raw = Column(json_document(), nullable=False)
     fetched_at = Column(DateTime(timezone=True), nullable=False)
 

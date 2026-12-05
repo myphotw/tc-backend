@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import Mock
 
@@ -14,7 +15,7 @@ from app.common.database import get_db
 from app.common.model_registry import Base
 from app.common.schema_sync import bootstrap_metadata_projection, is_migration_managed
 from app.kbl.clients import KblClient, KblProviderError
-from app.kbl.mapping import KblMappingError, active_regular_season, map_game, map_season, map_team
+from app.kbl.mapping import KblMappingError, active_regular_season, map_game, map_season, map_standing, map_team
 from app.kbl.models import KblGame, KblSeason, KblStanding, KblSyncRun, KblTeam
 from app.kbl.routers import router
 from app.kbl.services import KblSyncService
@@ -44,7 +45,7 @@ def standing(code, **changes):
     return dict(
         tcode=code, rank=2, win=4, loss=2, draw=1, contiWin=1, contiLoss=0,
         winDiff=1.5, tname="Fixture", tnameF="Fixture Team", hwin=3, hloss=0,
-        awin=1, aloss=2, lastRecord="4-2",
+        awin=1, aloss=2, lastRecord=[1, 2, 3, 4, 5],
     ) | changes
 
 
@@ -75,7 +76,9 @@ def provider():
         game("E", seasonCategory="EA", gameCode="07"),
         game("UNKNOWN-SEASON", seasonCategory="UNVERIFIED"),
     ]
-    client.standings.return_value = [standing("06"), standing("16", win=0, loss=0, draw=1)]
+    client.standings.return_value = [
+        standing("06"), standing("16", win=0, loss=0, draw=1, lastRecord="4-2"),
+    ]
     return client
 
 
@@ -97,6 +100,22 @@ def test_team_codes_are_distinct_strings(provider):
     assert (row["team_code"], row["team_code_d"], row["full_name"]) == ("06", "18", "Fixture KT")
     with pytest.raises(KblMappingError, match="teamCode"):
         map_team(raw | {"teamCode": 6})
+
+
+@pytest.mark.parametrize("last_record", [[1, 2, 3, 4, 5], [], None, "4-2"])
+def test_standing_last_record_preserves_value_and_raw_json(last_record):
+    raw = standing("06", lastRecord=last_record, extra={"provider_value": [None, ""]})
+    original = deepcopy(raw)
+    mapped = map_standing(raw, "REG-1")
+    assert mapped["last_record"] == last_record
+    assert type(mapped["last_record"]) is type(last_record)
+    assert mapped["raw"] == raw == original
+
+
+@pytest.mark.parametrize("last_record", [[1, "2"], [True, 2], [1, False], [1.0], {"result": 1}])
+def test_standing_last_record_rejects_non_integer_elements_and_invalid_shapes(last_record):
+    with pytest.raises(KblMappingError, match="^invalid lastRecord$"):
+        map_standing(standing("06", lastRecord=last_record), "REG-1")
 
 
 @pytest.mark.parametrize("started,ended,status", [
@@ -212,6 +231,8 @@ def test_admin_query_api_filters_classification_dates_and_sync_status(sqlite_eng
         assert first["rank"] == second["rank"] == 2
         assert first["games_played"] == 7 and first["win_rate"] == pytest.approx(4 / 6)
         assert second["games_played"] == 1 and second["win_rate"] is None
+        assert first["last_record"] == [1, 2, 3, 4, 5]
+        assert second["last_record"] == "4-2"
         assert client.get(f"{path}/standings?glkey=other", headers=headers).json() == []
         statuses = client.get(f"{path}/sync-status", headers=headers).json()
         assert statuses["last_success"]["id"] == statuses["latest_run"]["id"] == run_id

@@ -56,7 +56,8 @@ base
   -> 20261203_0014 (AstroJournal external filters)
   -> 20261203_0015 (AstroJournal equipment filters)
   -> 20261203_0016 (AstroJournal capture filter snapshots)
-  -> 20261205_0017 (KBL data foundation, head)
+  -> 20261205_0017 (KBL data foundation)
+  -> 20261205_0018 (KBL standings recent results JSONB, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -275,7 +276,13 @@ empty before downgrading through its revision.
 Revision `20261205_0017` adds the five migration-owned `kbl_*` tables.
 It does not populate any rows, change existing tables, or run a provider sync.
 Downgrade refuses to drop the KBL tables if any contains data, including sync
-history. Apply the revision before enabling KBL reads or running the manual sync.
+history.
+
+Revision `20261205_0018` changes only `kbl_standings.last_record` from Text to
+JSONB. Upgrade wraps legacy text as a JSON string without parsing it and keeps
+SQL NULL unchanged. Downgrade restores strings without JSON quotes and stores
+arrays as JSON-formatted text. Apply through `0018` before enabling the current
+KBL reads or running the manual sync.
 
 - The capture-date nullable expand migration deliberately contains no
   dual-write, backfill, read-path switch, constraint, or index work. Those
