@@ -29,6 +29,7 @@ from app.memorykeeper.routers import tags as memorykeeper_tags
 from app.memorykeeper.routers import auto_tags as memorykeeper_auto_tags
 from app.memorykeeper.routers import capture_date_cleanup as memorykeeper_capture_date_cleanup
 from app.memorykeeper.routers import reset as memorykeeper_reset
+from app.kbl import routers as kbl
 import logging
 import time
 
@@ -134,6 +135,7 @@ protected_api_router.include_router(memorykeeper_pending.router)
 protected_api_router.include_router(memorykeeper_place_cleanup.router)
 protected_api_router.include_router(memorykeeper_capture_date_cleanup.router)
 app.include_router(protected_api_router)
+app.include_router(kbl.router)
 
 
 @app.on_event("startup")

@@ -36,6 +36,7 @@ from app.astrojournal.models import (
     multi_night_framing_reference as _astro_multi_night_framing_reference,
 )
 from app.astrojournal.models import plate_solve_job as _plate_solve_job
+from app.kbl import models as _kbl_models
 
 
 __all__ = ["Base"]

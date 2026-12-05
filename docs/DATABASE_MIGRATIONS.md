@@ -52,7 +52,11 @@ base
   -> 20261021_0010 (Astro catalog favorites)
   -> 20261028_0011 (Equipment capture capability JSONB)
   -> 20261125_0012 (AstroJournal durable file cleanup requests)
-  -> 20261125_0013 (AstroJournal Reset incoming cleanup requests, head)
+  -> 20261125_0013 (AstroJournal Reset incoming cleanup requests)
+  -> 20261203_0014 (AstroJournal external filters)
+  -> 20261203_0015 (AstroJournal equipment filters)
+  -> 20261203_0016 (AstroJournal capture filter snapshots)
+  -> 20261205_0017 (KBL data foundation, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -263,10 +267,15 @@ part of the Equipment aggregate revision and existing `Equipment` change feed;
 no independent capability resource or migration-owned table is introduced.
 
 Revision `20261125_0012` adds the AstroJournal file cleanup request table.
-Downgrade refuses to drop the table while it contains requests. The revision
-graph remains single-head at `20261125_0013`, which adds the queue for incoming
+Downgrade refuses to drop the table while it contains requests. Revision
+`20261125_0013` adds the queue for incoming
 files whose UploadJob was removed by AstroJournal Reset. That queue must also be
 empty before downgrading through its revision.
+
+Revision `20261205_0017` adds the five migration-owned `kbl_*` tables.
+It does not populate any rows, change existing tables, or run a provider sync.
+Downgrade refuses to drop the KBL tables if any contains data, including sync
+history. Apply the revision before enabling KBL reads or running the manual sync.
 
 - The capture-date nullable expand migration deliberately contains no
   dual-write, backfill, read-path switch, constraint, or index work. Those

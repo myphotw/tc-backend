@@ -811,6 +811,27 @@ a live HTTP, codec, PostgreSQL concurrency, or NAS end-to-end test.
 
 ---
 
+## 오늘의KBL 관리자 조회 (1단계)
+
+모든 경로는 기존 관리자 Bearer로 보호한다. 토큰 누락·불일치는 `401`,
+서버에 관리자 토큰이 미설정이면 KBL 경로는 `503`으로 닫힌다.
+Android 앱에 공용 관리자 토큰을 배포하지 않는다. 현재는 읽기 전용 API이며,
+수집 절차와 데이터 제약은 [KBL_API_NOTES.md](KBL_API_NOTES.md)를 참고한다.
+
+| 경로 | 조회 조건 및 응답 |
+| --- | --- |
+| `GET /api/kbl/seasons` | 시즌 배열: `glkey`, `season_code`, `season_name`, `season_grade`, `season_category`, `game_code`, `starts_on`, `ends_on`, `fetched_at`. |
+| `GET /api/kbl/teams` | 구단 배열: `team_code`, `team_code_d`, `name`, `full_name`, `fetched_at`. 코드는 JSON 문자열이다. |
+| `GET /api/kbl/games` | 경기 배열. `glkey`, `from_date`, `to_date`(포함, ISO 날짜), `limit`(기본 200, 최대 500), `offset`(기본 0) 지원. 기본은 검증된 1군 정규시즌만 반환한다. `include_non_regular=true`로 별도 저장된 비정규·미확인 경기 조회. 역전된 날짜 범위는 `422`. |
+| `GET /api/kbl/standings` | 순위 배열. 선택적 `glkey` 필터; 미지정 시 가장 최근 저장한 순위의 시즌을 조회한다. 공동 순위 원본 보존, `games_played`·`win_rate` 계산 제공. |
+| `GET /api/kbl/sync-status` | `latest_run`과 `last_success` 객체(이력 없으면 `null`). 실행 ID, 선택 시즌, 시작·종료 시각, 전체·영역별 상태/건수/오류를 반환한다. |
+
+경기의 식별자는 `(glkey, gmkey)`다. `game_date`는 ISO 날짜,
+`game_start`, `game_end`, `game_time`, `playing_quarter`는 공급자 문자열
+또는 `null`이다. 점수는 nullable 정수, `is_first_team`은 확인할 수 없으면
+`null`이다. `phase`와 `status`는 별개이며 둘 다 `UNKNOWN`이 가능하다.
+원본 JSON은 DB에 저장하지만 조회 응답에는 내보내지 않는다.
+
 ## System
 
 | Method | Endpoint | Status | Description |
