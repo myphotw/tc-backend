@@ -3,6 +3,7 @@ uvicorn[standard]
 sqlalchemy
 alembic>=1.16,<2.0
 psycopg2-binary
+psycopg[binary]>=3.2,<4
 python-dotenv
 pydantic-settings
 cryptography
