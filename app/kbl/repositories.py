@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import case, or_, select
+from sqlalchemy import case, func, or_, select, type_coerce
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -56,6 +57,31 @@ class KblRepository:
 
     def teams(self):
         return self.db.scalars(select(KblTeam).order_by(KblTeam.team_code)).all()
+
+    def favorite_device_installation_ids(self, home_team_code: str, away_team_code: str) -> list[str]:
+        """Return a stable snapshot of opted-in FIDs without changing registrations."""
+        table = KblDeviceInstallation.__table__
+        fid = table.c.installation_id
+        codes = (home_team_code, away_team_code)
+        dialect = self.db.get_bind().dialect.name
+        if dialect == "postgresql":
+            # The model uses generic JSON with a PostgreSQL JSONB variant. Use
+            # the JSONB comparator explicitly for exact array membership (@>).
+            favorites = type_coerce(table.c.favorite_team_codes, JSONB)
+            matches_team = or_(*(favorites.contains([code]) for code in codes))
+        elif dialect == "sqlite":
+            favorites = func.json_each(table.c.favorite_team_codes).table_valued("value")
+            matches_team = select(favorites.c.value).where(favorites.c.value.in_(codes)).exists()
+        else:
+            raise NotImplementedError("KBL favorite-device lookup requires PostgreSQL or SQLite")
+        statement = (
+            select(fid)
+            .where(table.c.notifications_enabled.is_(True), func.trim(fid) != "", matches_team)
+            .distinct()
+            .order_by(fid)
+        )
+        with self.db.no_autoflush:
+            return list(self.db.scalars(statement))
 
     def upsert_device_installation(
         self,

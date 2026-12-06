@@ -123,6 +123,25 @@ the registration and replaces the previous FID when it changes. Send callers
 must pass the current stored FID; the sender itself does not store or refresh it.
 There is no public send endpoint or scheduled sender.
 
+For internal dispatch, `app.kbl.game_notifications.send_game_event_to_favorite_devices()`
+selects a snapshot of devices with notifications enabled and either game team in
+their favorites. It sends `GAME_STARTED` or `GAME_ENDED` as an FCM **data-only**
+message, with the keys `type`, `game_id`, `game_date` (ISO date), `title`, and
+`body`, so Android's `onMessageReceived()` can refresh widgets. Use a stable
+game ID (including the season when needed for uniqueness). The caller owns the
+DB session. Per-event start/end preferences are not yet synced to the server;
+only the global notification flag and favorite teams are applied.
+
+`app.kbl.fcm.send_to_installations()` keeps the first occurrence of each FID
+and sends groups of up to 500. Counts are for unique targets; each failure
+reports its zero-based index in the original input and a normalized code.
+An empty list sends nothing; malformed FID input is rejected before any
+send. A batch-level error marks that batch failed but does not stop later
+batches. Success means FCM accepted the message, not that Android received
+it. If there is no provider response, delivery is unconfirmed, not proof of
+non-delivery. No automatic retry, cross-call event deduplication, or
+registration deletion is performed.
+
 Initialization alone does not verify remote IAM permissions. On failure the
 module reports a fixed error code and the exception type, without logging
 the payload, key or FID. Restart the Backend with the new bind-mounted file

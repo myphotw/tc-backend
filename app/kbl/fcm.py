@@ -1,15 +1,19 @@
-"""Lazy, single-installation Firebase Cloud Messaging for Today's KBL."""
+"""Lazy Firebase Cloud Messaging for Today's KBL installations."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import logging
 from pathlib import Path
 import stat
 from threading import Lock
 from typing import TYPE_CHECKING
 
+from pydantic import TypeAdapter, ValidationError
+
 from app.common.config import settings
+from app.kbl.schemas import InstallationId
 
 if TYPE_CHECKING:
     from firebase_admin import App, messaging
@@ -19,6 +23,8 @@ logger = logging.getLogger(__name__)
 KBL_FIREBASE_PROJECT_ID = "kblnoty"
 _APP_NAME = "tc-backend-kbl-fcm"
 _APP_LOCK = Lock()
+_MAX_MULTICAST_TARGETS = 500
+_INSTALLATION_ID = TypeAdapter(InstallationId)
 
 
 class KblFcmError(RuntimeError):
@@ -27,6 +33,20 @@ class KblFcmError(RuntimeError):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
+
+
+@dataclass(frozen=True)
+class FcmTargetFailure:
+    input_index: int
+    error_code: str
+
+
+@dataclass(frozen=True)
+class FcmMulticastResult:
+    target_count: int
+    success_count: int
+    failure_count: int
+    failures: tuple[FcmTargetFailure, ...]
 
 
 def _failure(code: str, error: Exception | None = None) -> KblFcmError:
@@ -95,21 +115,9 @@ def initialize_firebase_app() -> App:
         return app
 
 
-def build_message(
-    installation_id: str,
-    *,
-    title: str | None = None,
-    body: str | None = None,
-    data: Mapping[str, str] | None = None,
-) -> messaging.Message:
-    """Build a message for an FCM-registered FID without reading credentials."""
-    if (
-        not isinstance(installation_id, str)
-        or not installation_id
-        or not installation_id.isprintable()
-        or any(char.isspace() for char in installation_id)
-    ):
-        raise _failure("FCM_INVALID_INSTALLATION_ID")
+def _message_data(
+    title: str | None, body: str | None, data: Mapping[str, str] | None,
+) -> dict[str, str] | None:
     if (
         (title is not None and not isinstance(title, str))
         or (body is not None and not isinstance(body, str))
@@ -125,12 +133,51 @@ def build_message(
         ))
     ):
         raise _failure("FCM_INVALID_MESSAGE")
+    return payload
+
+
+def build_message(
+    installation_id: str,
+    *,
+    title: str | None = None,
+    body: str | None = None,
+    data: Mapping[str, str] | None = None,
+) -> messaging.Message:
+    """Build a message for an FCM-registered FID without reading credentials."""
+    if (
+        not isinstance(installation_id, str)
+        or not installation_id
+        or not installation_id.isprintable()
+        or any(char.isspace() for char in installation_id)
+    ):
+        raise _failure("FCM_INVALID_INSTALLATION_ID")
+    payload = _message_data(title, body, data)
     _, _, messaging, _ = _load_sdk()
     try:
         notification = messaging.Notification(title=title, body=body) if title or body else None
         return messaging.Message(fid=installation_id, notification=notification, data=payload)
     except (TypeError, ValueError) as exc:
         raise _failure("FCM_INVALID_MESSAGE", exc) from None
+
+
+def _send_error_code(error: Exception | None, messaging, exceptions) -> str:
+    if isinstance(error, messaging.UnregisteredError):
+        return "FCM_UNREGISTERED"
+    if isinstance(error, messaging.SenderIdMismatchError):
+        return "FCM_SENDER_ID_MISMATCH"
+    if isinstance(error, messaging.QuotaExceededError):
+        return "FCM_QUOTA_EXCEEDED"
+    if isinstance(error, exceptions.FirebaseError):
+        return {
+            "INVALID_ARGUMENT": "FCM_INVALID_MESSAGE",
+            "UNAUTHENTICATED": "FCM_AUTH_FAILED",
+            "PERMISSION_DENIED": "FCM_PERMISSION_DENIED",
+            "UNAVAILABLE": "FCM_UNAVAILABLE",
+            "DEADLINE_EXCEEDED": "FCM_TIMEOUT",
+        }.get(error.code, "FCM_SEND_FAILED")
+    if isinstance(error, ValueError):
+        return "FCM_INVALID_MESSAGE"
+    return "FCM_SEND_FAILED"
 
 
 def send_to_installation(
@@ -146,22 +193,59 @@ def send_to_installation(
     _, _, messaging, exceptions = _load_sdk()
     try:
         return messaging.send(message, app=app)
-    except messaging.UnregisteredError as exc:
-        raise _failure("FCM_UNREGISTERED", exc) from None
-    except messaging.SenderIdMismatchError as exc:
-        raise _failure("FCM_SENDER_ID_MISMATCH", exc) from None
-    except messaging.QuotaExceededError as exc:
-        raise _failure("FCM_QUOTA_EXCEEDED", exc) from None
-    except exceptions.FirebaseError as exc:
-        code = {
-            "INVALID_ARGUMENT": "FCM_INVALID_MESSAGE",
-            "UNAUTHENTICATED": "FCM_AUTH_FAILED",
-            "PERMISSION_DENIED": "FCM_PERMISSION_DENIED",
-            "UNAVAILABLE": "FCM_UNAVAILABLE",
-            "DEADLINE_EXCEEDED": "FCM_TIMEOUT",
-        }.get(exc.code, "FCM_SEND_FAILED")
-        raise _failure(code, exc) from None
-    except ValueError as exc:
-        raise _failure("FCM_INVALID_MESSAGE", exc) from None
     except Exception as exc:
-        raise _failure("FCM_SEND_FAILED", exc) from None
+        raise _failure(_send_error_code(exc, messaging, exceptions), exc) from None
+
+
+def send_to_installations(
+    installation_ids: Sequence[str],
+    title: str | None = None,
+    body: str | None = None,
+    data: Mapping[str, str] | None = None,
+) -> FcmMulticastResult:
+    """Send to unique Android FIDs; failures use zero-based first input indices."""
+    if not isinstance(installation_ids, Sequence) or isinstance(installation_ids, (str, bytes, bytearray)):
+        raise _failure("FCM_INVALID_INSTALLATION_ID")
+    first_indices: dict[str, int] = {}
+    for index, installation_id in enumerate(installation_ids):
+        try:
+            fid = _INSTALLATION_ID.validate_python(installation_id)
+        except ValidationError:
+            raise _failure("FCM_INVALID_INSTALLATION_ID") from None
+        first_indices.setdefault(fid, index)
+    if not first_indices:
+        return FcmMulticastResult(0, 0, 0, ())
+
+    payload = _message_data(title, body, data)
+    try:
+        app = initialize_firebase_app()
+        _, _, messaging, exceptions = _load_sdk()
+    except KblFcmError as exc:
+        failures = tuple(FcmTargetFailure(index, exc.code) for index in first_indices.values())
+        return FcmMulticastResult(len(first_indices), 0, len(failures), failures)
+
+    targets = list(first_indices.items())
+    failures: list[FcmTargetFailure] = []
+    for offset in range(0, len(targets), _MAX_MULTICAST_TARGETS):
+        batch = targets[offset:offset + _MAX_MULTICAST_TARGETS]
+        try:
+            notification = messaging.Notification(title=title, body=body) if title or body else None
+            message = messaging.MulticastMessage(
+                fids=[fid for fid, _ in batch], notification=notification, data=payload,
+            )
+            responses = messaging.send_each_for_multicast(message, app=app).responses
+        except Exception as exc:
+            code = _send_error_code(exc, messaging, exceptions)
+        else:
+            if isinstance(responses, Sequence) and len(responses) == len(batch):
+                failures.extend(
+                    FcmTargetFailure(index, _send_error_code(response.exception, messaging, exceptions))
+                    for (_, index), response in zip(batch, responses) if not response.success
+                )
+                continue
+            code = "FCM_INVALID_BATCH_RESPONSE"
+        # Report a failed chunk without retrying it or discarding other chunks.
+        logger.warning("KBL FCM multicast failure code=%s target_count=%d", code, len(batch))
+        failures.extend(FcmTargetFailure(index, code) for _, index in batch)
+
+    return FcmMulticastResult(len(targets), len(targets) - len(failures), len(failures), tuple(failures))

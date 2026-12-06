@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import yaml
@@ -37,8 +37,10 @@ def sdk(monkeypatch):
     credentials = Mock()
     messaging = SimpleNamespace(
         Message=Mock(),
+        MulticastMessage=Mock(),
         Notification=Mock(),
         send=Mock(return_value="projects/kblnoty/messages/fixture"),
+        send_each_for_multicast=Mock(),
         UnregisteredError=FakeUnregisteredError,
         SenderIdMismatchError=FakeSenderIdMismatchError,
         QuotaExceededError=FakeQuotaExceededError,
@@ -208,6 +210,142 @@ def test_send_exceptions_are_sanitized(sdk, configured_key, caplog, error, code)
         assert value not in str(failure.value)
     assert all(record.exc_info is None for record in caplog.records)
     assert failure.value.__suppress_context__
+
+
+def _fid(number: int) -> str:
+    return f"c{number:021d}"
+
+
+def _responses(*errors):
+    return SimpleNamespace(responses=[SimpleNamespace(success=error is None, exception=error) for error in errors])
+
+
+@pytest.mark.parametrize("count", [1, 2, 500, 501])
+def test_multicast_uses_fids_and_chunks_at_500(sdk, configured_key, count):
+    firebase_admin, _, messaging = sdk
+    app = SimpleNamespace(project_id="kblnoty")
+    firebase_admin.get_app.return_value = app
+    fids = [_fid(i) for i in range(count)]
+    messages = [object(), object()]
+    messaging.MulticastMessage.side_effect = messages
+    chunks = [fids[start:start + 500] for start in range(0, count, 500)]
+    messaging.send_each_for_multicast.side_effect = [_responses(*([None] * len(chunk))) for chunk in chunks]
+    data = {"type": "GAME_STARTED"}
+
+    result = fcm.send_to_installations(fids, data=data)
+
+    assert result == fcm.FcmMulticastResult(count, count, 0, ())
+    assert messaging.MulticastMessage.call_args_list == [
+        call(fids=chunk, data=data, notification=None) for chunk in chunks
+    ]  # This also rejects passing the deprecated tokens keyword.
+    assert messaging.send_each_for_multicast.call_args_list == [call(message, app=app) for message in messages[:len(chunks)]]
+    firebase_admin.get_app.assert_called_once()
+    messaging.Notification.assert_not_called()
+    messaging.send.assert_not_called()
+
+
+def test_multicast_sdk_message_has_fids_and_no_tokens(monkeypatch, configured_key):
+    from firebase_admin import messaging
+
+    app = object()
+    monkeypatch.setattr(fcm, "initialize_firebase_app", lambda: app)
+    send = Mock(return_value=_responses(None, None))
+    monkeypatch.setattr(messaging, "send_each_for_multicast", send)
+    fids = [_fid(1), _fid(2)]
+
+    assert fcm.send_to_installations(fids, "Title", "Body").success_count == 2
+
+    message, = send.call_args.args
+    assert message.fids == fids
+    assert message.tokens is None
+    assert (message.notification.title, message.notification.body) == ("Title", "Body")
+    assert send.call_args.kwargs == {"app": app}
+
+
+def test_multicast_no_targets_does_not_initialize_or_send(monkeypatch):
+    load_sdk = Mock()
+    monkeypatch.setattr(fcm, "_load_sdk", load_sdk)
+    assert fcm.send_to_installations([]) == fcm.FcmMulticastResult(0, 0, 0, ())
+    load_sdk.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [None, 1, "", "registered:token", f"{FIXTURE_FID}\n", "a" * 22])
+def test_multicast_invalid_fid_rejects_entire_input_before_initialization(sdk, invalid):
+    firebase_admin, _, messaging = sdk
+    with pytest.raises(fcm.KblFcmError, match="^FCM_INVALID_INSTALLATION_ID$"):
+        fcm.send_to_installations([FIXTURE_FID, invalid], data={"type": "test"})
+    firebase_admin.get_app.assert_not_called()
+    messaging.send_each_for_multicast.assert_not_called()
+
+
+def test_multicast_rejects_single_string_in_place_of_sequence(sdk):
+    _, _, messaging = sdk
+    with pytest.raises(fcm.KblFcmError, match="^FCM_INVALID_INSTALLATION_ID$"):
+        fcm.send_to_installations(FIXTURE_FID, data={"type": "test"})
+    messaging.send_each_for_multicast.assert_not_called()
+
+
+def test_multicast_keeps_input_order_and_first_index_and_redacts_errors(sdk, configured_key, caplog):
+    firebase_admin, _, messaging = sdk
+    firebase_admin.get_app.return_value = SimpleNamespace(project_id="kblnoty")
+    first, second, third = [_fid(i) for i in (3, 1, 2)]
+    secret = f"{second} {third} {FIXTURE_CONTENT} private_key_fixture"
+    messaging.send_each_for_multicast.return_value = _responses(
+        None, FakeUnregisteredError("NOT_FOUND", secret), FakeFirebaseError("UNAVAILABLE", secret),
+    )
+
+    result = fcm.send_to_installations([first, first, second, third, second], data={"body": FIXTURE_CONTENT})
+
+    messaging.MulticastMessage.assert_called_once_with(
+        fids=[first, second, third], notification=None, data={"body": FIXTURE_CONTENT},
+    )
+    assert result == fcm.FcmMulticastResult(3, 1, 2, (
+        fcm.FcmTargetFailure(2, "FCM_UNREGISTERED"), fcm.FcmTargetFailure(3, "FCM_UNAVAILABLE"),
+    ))
+    for value in (first, second, third, FIXTURE_CONTENT, "private_key_fixture"):
+        assert value not in repr(result)
+        assert value not in caplog.text
+
+
+def test_multicast_chunk_exception_does_not_skip_next_chunk(sdk, configured_key, caplog):
+    firebase_admin, _, messaging = sdk
+    firebase_admin.get_app.return_value = SimpleNamespace(project_id="kblnoty")
+    first = _fid(0)
+    fids = [first, first, *[_fid(i) for i in range(1, 501)]]
+    messaging.send_each_for_multicast.side_effect = [
+        RuntimeError(f"{first} {FIXTURE_CONTENT} private_key_fixture"),
+        _responses(FakeQuotaExceededError("RESOURCE_EXHAUSTED", FIXTURE_CONTENT)),
+    ]
+
+    result = fcm.send_to_installations(fids, data={"body": FIXTURE_CONTENT})
+
+    assert (result.target_count, result.success_count, result.failure_count) == (501, 0, 501)
+    assert result.failures[0] == fcm.FcmTargetFailure(0, "FCM_SEND_FAILED")
+    assert result.failures[499] == fcm.FcmTargetFailure(500, "FCM_SEND_FAILED")
+    assert result.failures[500] == fcm.FcmTargetFailure(501, "FCM_QUOTA_EXCEEDED")
+    assert messaging.send_each_for_multicast.call_count == 2
+    assert "FCM_SEND_FAILED" in caplog.text
+    for value in (first, FIXTURE_CONTENT, "private_key_fixture"):
+        assert value not in repr(result)
+        assert value not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_multicast_can_report_setup_failure_for_every_unique_target(monkeypatch):
+    monkeypatch.setattr(fcm.settings, "KBL_FCM_SERVICE_ACCOUNT_FILE", None)
+    assert fcm.send_to_installations([FIXTURE_FID, FIXTURE_FID], data={"type": "test"}) == fcm.FcmMulticastResult(
+        1, 0, 1, (fcm.FcmTargetFailure(0, "FCM_NOT_CONFIGURED"),),
+    )
+
+
+def test_multicast_does_not_guess_at_mismatched_providers_responses(sdk, configured_key):
+    firebase_admin, _, messaging = sdk
+    firebase_admin.get_app.return_value = SimpleNamespace(project_id="kblnoty")
+    messaging.send_each_for_multicast.return_value = _responses(None)
+    assert fcm.send_to_installations([_fid(1), _fid(2)], data={"type": "test"}) == fcm.FcmMulticastResult(
+        2, 0, 2, (fcm.FcmTargetFailure(0, "FCM_INVALID_BATCH_RESPONSE"),
+                  fcm.FcmTargetFailure(1, "FCM_INVALID_BATCH_RESPONSE")),
+    )
 
 
 def test_nas_compose_exposes_fcm_key_only_to_backend():
