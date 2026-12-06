@@ -66,6 +66,20 @@ The repository `.env.example` intentionally contains an empty placeholder.
 The bundled Folder Watcher reads the same environment variable and adds the
 Bearer header without logging it.
 
+### KBL app read access
+
+Set the optional `KBL_APP_READ_TOKEN` in the server's private environment to
+a separate, randomly generated value. A nonempty app token requires a nonempty
+`TC_BACKEND_AUTH_TOKEN` with a different value; the application rejects an
+unsafe configuration at startup. An unset or blank app token disables app access.
+
+Over HTTPS, the app sends `Authorization: Bearer <KBL app read token>` for
+`GET /api/kbl/seasons`, `/api/kbl/teams`, `/api/kbl/games`, and
+`/api/kbl/standings` only. `/api/kbl/sync-status` and all other protected
+routes still require the administrator token. Do not put the administrator
+token in the app. If the app token is exposed, replace it in the server and
+app configurations; there is no automatic token refresh.
+
 ## External NAS topology
 
 The supported external route is:

@@ -10,7 +10,7 @@ from app.common.config import settings
 
 logger = logging.getLogger(__name__)
 
-_bearer_scheme = HTTPBearer(
+backend_bearer_scheme = HTTPBearer(
     auto_error=False,
     scheme_name="TCBackendBearer",
     description="TC Backend access token",
@@ -19,7 +19,7 @@ _bearer_scheme = HTTPBearer(
 
 def require_backend_auth(
     request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),
+    credentials: HTTPAuthorizationCredentials | None = Security(backend_bearer_scheme),
 ) -> None:
     """Protect API routes when ``TC_BACKEND_AUTH_TOKEN`` is configured."""
     expected_token = settings.TC_BACKEND_AUTH_TOKEN

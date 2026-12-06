@@ -27,6 +27,7 @@ TEST_RUNTIME_ENV = {
     "POSTGRES_PASSWORD": "tc_backend_pytest_password",
     "MASTER_KEY": TEST_MASTER_KEY,
     "TC_BACKEND_AUTH_TOKEN": "",
+    "KBL_APP_READ_TOKEN": "",
     "PHOTO_PLATFORM_ROOT": "./watcher_data/pytest-runtime",
     "INCOMING_DIR": "./watcher_data/pytest-runtime/incoming",
     "ORIGINAL_DIR": "./watcher_data/pytest-runtime/original",

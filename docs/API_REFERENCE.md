@@ -15,8 +15,9 @@ Authorization: Bearer <TC Backend token>
 
 This includes capabilities/readiness, upload and polling, Common and Astro
 Gallery, Changes, ObservationRecord mutations, API-key administration,
-Geocoding, Places, Weather, and Plate Solve. Missing, empty, malformed, Basic,
-or incorrect credentials return HTTP `401`:
+Geocoding, Places, Weather, and Plate Solve. Only the four KBL data reads
+listed below also accept a separate app read token. Missing, empty, malformed,
+Basic, or incorrect credentials return HTTP `401`:
 
 ```json
 {
@@ -811,12 +812,16 @@ a live HTTP, codec, PostgreSQL concurrency, or NAS end-to-end test.
 
 ---
 
-## 오늘의KBL 관리자 조회 (1단계)
+## 오늘의KBL 조회
 
-모든 경로는 기존 관리자 Bearer로 보호한다. 토큰 누락·불일치는 `401`,
-서버에 관리자 토큰이 미설정이면 KBL 경로는 `503`으로 닫힌다.
-Android 앱에 공용 관리자 토큰을 배포하지 않는다. 현재는 읽기 전용 API이며,
-수집 절차와 데이터 제약은 [KBL_API_NOTES.md](KBL_API_NOTES.md)를 참고한다.
+`seasons`, `teams`, `games`, `standings` GET은 관리자 토큰 또는
+`KBL_APP_READ_TOKEN`을 `Authorization: Bearer <token>`으로 받는다.
+`sync-status`는 관리자 전용이다. 앱 토큰은 공통 및 다른 서비스 API에서
+허용하지 않는다. 토큰 누락·불일치는 `401`이다. 앱 토큰이 비어 있으면
+관리자 토큰만 허용하며, 관리자 토큰도 미설정이면 KBL 경로는 `503`이다.
+앱 토큰을 설정하려면 서로 다른 비어 있지 않은 관리자 토큰을 함께 설정해야 한다.
+Android 앱에 공용 관리자 토큰을 배포하지 않는다. 수집 절차와 데이터 제약은
+[KBL_API_NOTES.md](KBL_API_NOTES.md)를 참고한다.
 
 | 경로 | 조회 조건 및 응답 |
 | --- | --- |

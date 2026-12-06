@@ -6,11 +6,12 @@ import pytest
 import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app.common.config import settings
+from app.common.config import Settings, settings
 from app.common.database import get_db
 from app.common.model_registry import Base
 from app.common.schema_sync import bootstrap_metadata_projection, is_migration_managed
@@ -19,6 +20,7 @@ from app.kbl.mapping import KblMappingError, active_regular_season, map_game, ma
 from app.kbl.models import KblGame, KblSeason, KblStanding, KblSyncRun, KblTeam
 from app.kbl.routers import router
 from app.kbl.services import KblSyncService
+from tests.test_backend_auth import request_app
 
 
 NOW = datetime(2026, 12, 4, 16, tzinfo=timezone.utc)
@@ -236,6 +238,67 @@ def test_admin_query_api_filters_classification_dates_and_sync_status(sqlite_eng
         assert client.get(f"{path}/standings?glkey=other", headers=headers).json() == []
         statuses = client.get(f"{path}/sync-status", headers=headers).json()
         assert statuses["last_success"]["id"] == statuses["latest_run"]["id"] == run_id
+
+
+def test_kbl_app_read_token_only_grants_the_four_data_reads(sqlite_engine, monkeypatch):
+    from app.main import app
+
+    def db_dependency():
+        with Session(sqlite_engine) as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, db_dependency)
+    monkeypatch.setattr(settings, "TC_BACKEND_AUTH_TOKEN", "fixture-admin")
+    monkeypatch.setattr(settings, "KBL_APP_READ_TOKEN", SecretStr("fixture-kbl-app"))
+    app_headers = {"Authorization": "Bearer fixture-kbl-app"}
+    admin_headers = {"Authorization": "Bearer fixture-admin"}
+
+    for resource in ("seasons", "teams", "games", "standings"):
+        path = f"/api/kbl/{resource}"
+        response = request_app("GET", path, headers=app_headers)
+        assert response.status_code == 200, path
+        assert response.json() == []
+        assert request_app("GET", path, headers=admin_headers).status_code == 200, path
+        for rejected in ({}, {"Authorization": "Bearer wrong-fixture"}, {"Authorization": "Basic fixture-kbl-app"}):
+            unauthorized = request_app("GET", path, headers=rejected)
+            assert unauthorized.status_code == 401, path
+            assert unauthorized.json()["detail"]["code"] == "UNAUTHORIZED"
+            assert unauthorized.headers["www-authenticate"] == "Bearer"
+
+    for path in (
+        "/api/kbl/sync-status",
+        "/api/common/capabilities",
+        "/api/common/gallery",
+        "/api/memorykeeper/gallery/photos",
+        "/api/astro/gallery",
+    ):
+        assert request_app("GET", path, headers=app_headers).status_code == 401, path
+
+    sync_status = request_app("GET", "/api/kbl/sync-status", headers=admin_headers)
+    assert sync_status.status_code == 200
+    assert sync_status.json() == {"latest_run": None, "last_success": None}
+    assert request_app("GET", "/api/common/capabilities", headers=admin_headers).status_code == 200
+
+
+@pytest.mark.parametrize("app_token", [None, "", "  "])
+def test_unconfigured_kbl_app_token_preserves_admin_only_reads(monkeypatch, app_token):
+    configured = Settings(_env_file=None, TC_BACKEND_AUTH_TOKEN="fixture-admin", KBL_APP_READ_TOKEN=app_token)
+    assert configured.KBL_APP_READ_TOKEN is None
+    monkeypatch.setattr(settings, "TC_BACKEND_AUTH_TOKEN", configured.TC_BACKEND_AUTH_TOKEN)
+    monkeypatch.setattr(settings, "KBL_APP_READ_TOKEN", configured.KBL_APP_READ_TOKEN)
+    headers = {"Authorization": "Bearer fixture-kbl-app"}
+    assert request_app("GET", "/api/kbl/seasons", headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize("admin_token,error", [
+    (None, "KBL_APP_READ_TOKEN requires TC_BACKEND_AUTH_TOKEN"),
+    (" ", "KBL_APP_READ_TOKEN requires TC_BACKEND_AUTH_TOKEN"),
+    ("fixture-kbl-app", "KBL_APP_READ_TOKEN must differ from TC_BACKEND_AUTH_TOKEN"),
+])
+def test_kbl_app_token_rejects_unsafe_settings_without_revealing_secret(admin_token, error):
+    with pytest.raises(RuntimeError, match=error) as exc:
+        Settings(_env_file=None, TC_BACKEND_AUTH_TOKEN=admin_token, KBL_APP_READ_TOKEN="fixture-kbl-app")
+    assert "fixture-kbl-app" not in str(exc.value)
 
 
 def test_kbl_tables_are_excluded_from_startup_bootstrap():

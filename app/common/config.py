@@ -1,6 +1,7 @@
 from pathlib import Path
+from secrets import compare_digest
 
-from pydantic import model_validator
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +21,7 @@ class Settings(BaseSettings):
     POSTGRES_PASSWORD: str
     MASTER_KEY: str
     TC_BACKEND_AUTH_TOKEN: str | None = None
+    KBL_APP_READ_TOKEN: SecretStr | None = None
 
     PHOTO_PLATFORM_ROOT: str = "./PhotoPlatform"
     INCOMING_DIR: str | None = None
@@ -44,6 +46,22 @@ class Settings(BaseSettings):
     GEOCODING_MONTHLY_LIMIT: int = 100000
     WEATHER_MONTHLY_LIMIT: int = 100000
     PLATESOLVE_MONTHLY_LIMIT: int = 100000
+
+    @model_validator(mode="after")
+    def validate_kbl_app_read_auth(self) -> "Settings":
+        app_token = self.KBL_APP_READ_TOKEN
+        if app_token is None or not app_token.get_secret_value().strip():
+            self.KBL_APP_READ_TOKEN = None
+            return self
+        # Fail at configuration load, without attaching settings input to a
+        # Pydantic validation error. The common LAN bypass must not be active
+        # while the app token is enabled.
+        admin_token = self.TC_BACKEND_AUTH_TOKEN
+        if not admin_token or not admin_token.strip():
+            raise RuntimeError("KBL_APP_READ_TOKEN requires TC_BACKEND_AUTH_TOKEN")
+        if compare_digest(app_token.get_secret_value().encode("utf-8"), admin_token.encode("utf-8")):
+            raise RuntimeError("KBL_APP_READ_TOKEN must differ from TC_BACKEND_AUTH_TOKEN")
+        return self
 
     @model_validator(mode="after")
     def resolve_storage_dirs(self) -> "Settings":

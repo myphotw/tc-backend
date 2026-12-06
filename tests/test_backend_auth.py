@@ -295,21 +295,32 @@ class BackendAuthenticationTests(unittest.TestCase):
             {"TCBackendBearer": []},
             schema["paths"]["/"]["get"].get("security", []),
         )
-        protected_operations = 0
+        kbl_read_operations = {
+            ("get", "/api/kbl/seasons"),
+            ("get", "/api/kbl/teams"),
+            ("get", "/api/kbl/games"),
+            ("get", "/api/kbl/standings"),
+        }
+        checked_operations = set()
         for path, path_item in schema["paths"].items():
             if not path.startswith("/api/"):
                 continue
-            for method in ("get", "post", "put", "patch", "delete"):
+            for method in ("get", "post", "put", "patch", "delete", "head", "options", "trace"):
                 operation = path_item.get(method)
                 if operation is None:
                     continue
-                protected_operations += 1
-                self.assertIn(
-                    {"TCBackendBearer": []},
+                operation_key = (method, path)
+                checked_operations.add(operation_key)
+                expected_security = [{"TCBackendBearer": []}]
+                if operation_key in kbl_read_operations:
+                    expected_security.append({"KBLReadBearer": []})
+                self.assertCountEqual(
                     operation.get("security", []),
-                    msg=f"Missing bearer security: {method.upper()} {path}",
+                    expected_security,
+                    msg=f"Expected security alternatives {expected_security}: {method.upper()} {path}",
                 )
-        self.assertGreater(protected_operations, 0)
+        self.assertEqual(kbl_read_operations - checked_operations, set(), "Missing KBL read operations")
+        self.assertIn(("get", "/api/kbl/sync-status"), checked_operations)
 
     def test_unconfigured_or_blank_token_keeps_lan_compatibility(self) -> None:
         for token in (None, "   "):
