@@ -1,16 +1,26 @@
+import logging
 from datetime import date
 from secrets import compare_digest
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.common.config import settings
 from app.common.database import get_db
 from app.common.security.auth import backend_bearer_scheme, require_backend_auth
-from app.kbl.repositories import KblRepository
-from app.kbl.schemas import GameResponse, SeasonResponse, StandingResponse, SyncStatusResponse, TeamResponse
+from app.kbl.repositories import KblInstallationIdConflict, KblRepository, UnknownKblFavoriteTeamCode
+from app.kbl.schemas import (
+    DeviceInstallationRequest, DeviceInstallationResponse, GameResponse, SeasonResponse,
+    StandingResponse, SyncStatusResponse, TeamResponse,
+)
+
+
+logger = logging.getLogger(__name__)
 
 
 def _require_kbl_admin_configured() -> None:
@@ -52,9 +62,45 @@ def require_kbl_read(
     require_backend_auth(request, admin_credentials)
 
 
+_kbl_device_bearer = HTTPBearer(auto_error=False, scheme_name="KBLDeviceBearer", description="KBL device write token")
+
+
+def require_kbl_device(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_kbl_device_bearer)],
+) -> None:
+    app_token = settings.KBL_APP_DEVICE_TOKEN
+    if app_token is None or not app_token.get_secret_value().strip():
+        raise HTTPException(status_code=503, detail={"code": "KBL_DEVICE_AUTH_NOT_CONFIGURED"})
+    _require_kbl_admin_configured()
+    if (
+        credentials is None
+        or credentials.scheme.casefold() != "bearer"
+        or not compare_digest(credentials.credentials.encode("utf-8"), app_token.get_secret_value().encode("utf-8"))
+    ):
+        raise HTTPException(
+            status_code=401, detail={"code": "UNAUTHORIZED", "message": "Authentication required"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+class _DeviceInstallationRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def without_request_values(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                # FastAPI's normal validation payload can repeat the submitted FID or body.
+                raise HTTPException(status_code=422, detail={"code": "INVALID_KBL_DEVICE_INSTALLATION"}) from None
+
+        return without_request_values
+
+
 router = APIRouter(prefix="/api/kbl", tags=["KBL"])
 read_router = APIRouter(dependencies=[Depends(require_kbl_read)])
 admin_router = APIRouter(dependencies=[Depends(require_kbl_admin)])
+device_router = APIRouter(dependencies=[Depends(require_kbl_device)], route_class=_DeviceInstallationRoute)
 Db = Annotated[Session, Depends(get_db)]
 SeasonKey = Annotated[str | None, Query(min_length=1, max_length=64)]
 
@@ -94,5 +140,31 @@ def sync_status(db: Db):
     return {"latest_run": latest_run, "last_success": last_success}
 
 
+@device_router.put(
+    "/device-installations/current", response_model=DeviceInstallationResponse,
+    responses={
+        401: {"description": "Device bearer token required"},
+        409: {"description": "Installation ID belongs to another device"},
+        422: {"description": "Invalid registration or unknown favorite team code"},
+        500: {"description": "Device registration could not be saved"},
+        503: {"description": "Device authentication is not configured"},
+    },
+)
+def save_current_device_installation(payload: DeviceInstallationRequest, db: Db) -> DeviceInstallationResponse:
+    try:
+        with db.begin():
+            updated_at = KblRepository(db).upsert_device_installation(**payload.model_dump())
+    except UnknownKblFavoriteTeamCode:
+        raise HTTPException(status_code=422, detail={"code": "UNKNOWN_KBL_FAVORITE_TEAM_CODE"}) from None
+    except KblInstallationIdConflict:
+        raise HTTPException(status_code=409, detail={"code": "KBL_INSTALLATION_ID_CONFLICT"}) from None
+    except SQLAlchemyError as exc:
+        # Do not expose DB exception text or SQL parameters, which may contain a FID.
+        logger.error("kbl_device_installation_write_failed exception_type=%s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail={"code": "KBL_DEVICE_INSTALLATION_WRITE_FAILED"}) from None
+    return DeviceInstallationResponse(success=True, updated_at=updated_at)
+
+
 router.include_router(read_router)
 router.include_router(admin_router)
+router.include_router(device_router)

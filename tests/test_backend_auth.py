@@ -301,6 +301,7 @@ class BackendAuthenticationTests(unittest.TestCase):
             ("get", "/api/kbl/games"),
             ("get", "/api/kbl/standings"),
         }
+        kbl_device_operation = ("put", "/api/kbl/device-installations/current")
         checked_operations = set()
         for path, path_item in schema["paths"].items():
             if not path.startswith("/api/"):
@@ -314,6 +315,8 @@ class BackendAuthenticationTests(unittest.TestCase):
                 expected_security = [{"TCBackendBearer": []}]
                 if operation_key in kbl_read_operations:
                     expected_security.append({"KBLReadBearer": []})
+                elif operation_key == kbl_device_operation:
+                    expected_security = [{"KBLDeviceBearer": []}]
                 self.assertCountEqual(
                     operation.get("security", []),
                     expected_security,
@@ -321,6 +324,7 @@ class BackendAuthenticationTests(unittest.TestCase):
                 )
         self.assertEqual(kbl_read_operations - checked_operations, set(), "Missing KBL read operations")
         self.assertIn(("get", "/api/kbl/sync-status"), checked_operations)
+        self.assertIn(kbl_device_operation, checked_operations)
 
     def test_unconfigured_or_blank_token_keeps_lan_compatibility(self) -> None:
         for token in (None, "   "):

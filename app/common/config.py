@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     MASTER_KEY: str
     TC_BACKEND_AUTH_TOKEN: str | None = None
     KBL_APP_READ_TOKEN: SecretStr | None = None
+    KBL_APP_DEVICE_TOKEN: SecretStr | None = None
+    KBL_FCM_SERVICE_ACCOUNT_FILE: str | None = None
 
     PHOTO_PLATFORM_ROOT: str = "./PhotoPlatform"
     INCOMING_DIR: str | None = None
@@ -61,6 +63,25 @@ class Settings(BaseSettings):
             raise RuntimeError("KBL_APP_READ_TOKEN requires TC_BACKEND_AUTH_TOKEN")
         if compare_digest(app_token.get_secret_value().encode("utf-8"), admin_token.encode("utf-8")):
             raise RuntimeError("KBL_APP_READ_TOKEN must differ from TC_BACKEND_AUTH_TOKEN")
+        return self
+
+    @model_validator(mode="after")
+    def validate_kbl_app_device_auth(self) -> "Settings":
+        device_token = self.KBL_APP_DEVICE_TOKEN
+        if device_token is None or not device_token.get_secret_value().strip():
+            self.KBL_APP_DEVICE_TOKEN = None
+            return self
+        # Keep the common backend out of unauthenticated LAN mode when a KBL
+        # device write token is enabled, just as for the KBL read token.
+        admin_token = self.TC_BACKEND_AUTH_TOKEN
+        if not admin_token or not admin_token.strip():
+            raise RuntimeError("KBL_APP_DEVICE_TOKEN requires TC_BACKEND_AUTH_TOKEN")
+        token = device_token.get_secret_value().encode("utf-8")
+        if compare_digest(token, admin_token.encode("utf-8")):
+            raise RuntimeError("KBL_APP_DEVICE_TOKEN must differ from TC_BACKEND_AUTH_TOKEN")
+        read_token = self.KBL_APP_READ_TOKEN
+        if read_token is not None and compare_digest(token, read_token.get_secret_value().encode("utf-8")):
+            raise RuntimeError("KBL_APP_DEVICE_TOKEN must differ from KBL_APP_READ_TOKEN")
         return self
 
     @model_validator(mode="after")

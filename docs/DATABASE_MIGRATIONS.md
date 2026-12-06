@@ -57,7 +57,8 @@ base
   -> 20261203_0015 (AstroJournal equipment filters)
   -> 20261203_0016 (AstroJournal capture filter snapshots)
   -> 20261205_0017 (KBL data foundation)
-  -> 20261205_0018 (KBL standings recent results JSONB, head)
+  -> 20261205_0018 (KBL standings recent results JSONB)
+  -> 20261206_0019 (KBL device installations, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -283,6 +284,13 @@ JSONB. Upgrade wraps legacy text as a JSON string without parsing it and keeps
 SQL NULL unchanged. Downgrade restores strings without JSON quotes and stores
 arrays as JSON-formatted text. Apply through `0018` before enabling the current
 KBL reads or running the manual sync.
+
+Revision `20261206_0019` adds only `kbl_device_installations`: UUID primary
+key, unique FID, JSONB favorite team codes, notification flag, app version,
+and timezone-aware creation, update, and last-seen timestamps. Registration
+writes validate the JSONB codes against `kbl_teams.team_code`. Apply `0019`
+before enabling device registration. Downgrade drops only the new table and
+refuses to proceed if any device registrations exist.
 
 - The capture-date nullable expand migration deliberately contains no
   dual-write, backfill, read-path switch, constraint, or index work. Those

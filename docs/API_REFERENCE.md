@@ -837,6 +837,45 @@ Android 앱에 공용 관리자 토큰을 배포하지 않는다. 수집 절차�
 `null`이다. `phase`와 `status`는 별개이며 둘 다 `UNKNOWN`이 가능하다.
 원본 JSON은 DB에 저장하지만 조회 응답에는 내보내지 않는다.
 
+### `PUT /api/kbl/device-installations/current`
+
+`Authorization: Bearer <KBL_APP_DEVICE_TOKEN>` 전용이다. 관리자 토큰과
+KBL 조회 토큰은 이 경로에 사용할 수 없다. 앱은 자체 발급한 UUID를 `device_id`로
+보존하고, FCM의 `onRegistered()`가 전달한 최신 FID를 `installation_id`로 보낸다.
+
+```json
+{
+  "device_id": "44444444-4444-4444-8444-444444444444",
+  "installation_id": "c0123456789abcdefghijk",
+  "favorite_team_codes": ["06"],
+  "notifications_enabled": true,
+  "app_version": "1.0.0"
+}
+```
+
+모든 필드는 필수다. FID는 현재 Android SDK의 22자리 base64url 형식(첫 문자
+`c`–`f`)을 받는다. 구단 코드는 `GET /api/kbl/teams`의 `team_code` 문자열과
+정확히 일치해야 하며, 중복은 허용하지 않는다(최대 100개, `[]` 허용).
+`notifications_enabled`는 JSON 불리언이고, 앱 버전은 비어 있지 않은 최대
+64자 문자열이다. 생성과 갱신 모두 `200`을 반환한다.
+
+```json
+{"success": true, "updated_at": "2026-12-06T03:00:00Z"}
+```
+
+같은 `device_id`로 다시 보내면 FID와 설정을 교체하고 `updated_at`,
+`last_seen_at`을 갱신하며 `created_at`은 유지한다. 이미 다른 기기에 연결된
+FID는 이전하거나 탈취하지 않는다. 응답에 FID를 포함하지 않고, 이 요청 자체는
+알림을 발송하지 않는다.
+
+| 상태 | `detail.code` |
+| --- | --- |
+| `401` | `UNAUTHORIZED` (토큰 누락 또는 불일치) |
+| `409` | `KBL_INSTALLATION_ID_CONFLICT` |
+| `422` | `INVALID_KBL_DEVICE_INSTALLATION` 또는 `UNKNOWN_KBL_FAVORITE_TEAM_CODE` |
+| `500` | `KBL_DEVICE_INSTALLATION_WRITE_FAILED` |
+| `503` | `KBL_DEVICE_AUTH_NOT_CONFIGURED` (기기 토큰 미설정) |
+
 ## System
 
 | Method | Endpoint | Status | Description |

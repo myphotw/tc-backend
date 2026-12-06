@@ -12,4 +12,5 @@ python-multipart
 requests
 google-cloud-vision
 google-auth
+firebase-admin==7.8.0
 watchdog

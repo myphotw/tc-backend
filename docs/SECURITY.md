@@ -75,10 +75,58 @@ unsafe configuration at startup. An unset or blank app token disables app access
 
 Over HTTPS, the app sends `Authorization: Bearer <KBL app read token>` for
 `GET /api/kbl/seasons`, `/api/kbl/teams`, `/api/kbl/games`, and
-`/api/kbl/standings` only. `/api/kbl/sync-status` and all other protected
-routes still require the administrator token. Do not put the administrator
+`/api/kbl/standings` only. `/api/kbl/sync-status` and the common backend's
+protected routes still require the administrator token. Do not put the administrator
 token in the app. If the app token is exposed, replace it in the server and
 app configurations; there is no automatic token refresh.
+
+### KBL app device registration
+
+Set `KBL_APP_DEVICE_TOKEN` to a separate randomly generated secret to enable
+`PUT /api/kbl/device-installations/current`. It must differ from both
+`TC_BACKEND_AUTH_TOKEN` and `KBL_APP_READ_TOKEN`, and administrator auth must be
+configured to prevent unauthenticated LAN mode. Only the device token is accepted
+on this route. Leave it blank to disable writes. Use HTTPS and keep bearer
+tokens out of source control and request logs. The shared device token grants
+access to the registration route, not per-device authentication; `device_id`
+and FID are identifiers, not credentials.
+
+### KBL Firebase Cloud Messaging
+
+KBL uses a separate service account for the Firebase project `kblnoty`.
+Keep its JSON outside the repository and Docker build context. On NAS,
+`docker-compose.nas.yml` binds
+`/volume1/Server/Secrets/KBLFirebase/kbl-fcm-sender.json` to
+`/run/secrets/kbl-fcm-service-account.json` read-only on `backend` only.
+Keep host permissions at `0600` and verify the container user can read the
+file without making it more broadly readable. The bind does not create a
+missing source directory; provision the file before creating the NAS Backend.
+Do not set the FCM path in the shared NAS `.env`; Compose already injects
+`KBL_FCM_SERVICE_ACCOUNT_FILE` for Backend only. Neither the Google Vision
+mount nor `GOOGLE_APPLICATION_CREDENTIALS` is changed by this setup.
+
+For local development the FCM path may be unset. The Backend does not load
+Firebase or read the key at startup. Use the internal interface
+`app.kbl.fcm.send_to_installation(installation_id, *, title=None, body=None, data=None)`
+with the latest FCM-registered Firebase Installation ID (FID) for the target
+app instance. It initializes one named Firebase app per process and returns
+the FCM message ID. `build_message(installation_id, ...)` sets `Message.fid`
+only; there is no registration-token fallback. A non-string, empty or
+whitespace/control-containing ID is rejected as `FCM_INVALID_INSTALLATION_ID`.
+The sender does not verify registration until FCM processes the send.
+
+For Android integration, submit the FID from FCM's
+[`onRegistered(installationId)` callback](https://firebase.google.com/docs/cloud-messaging/android/get-started#implement_the_onregistered_callback)
+through the device registration endpoint whenever the callback fires, using
+the same app-generated `device_id` for the same device. The endpoint refreshes
+the registration and replaces the previous FID when it changes. Send callers
+must pass the current stored FID; the sender itself does not store or refresh it.
+There is no public send endpoint or scheduled sender.
+
+Initialization alone does not verify remote IAM permissions. On failure the
+module reports a fixed error code and the exception type, without logging
+the payload, key or FID. Restart the Backend with the new bind-mounted file
+after rotating the key.
 
 ## External NAS topology
 

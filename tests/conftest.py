@@ -28,6 +28,8 @@ TEST_RUNTIME_ENV = {
     "MASTER_KEY": TEST_MASTER_KEY,
     "TC_BACKEND_AUTH_TOKEN": "",
     "KBL_APP_READ_TOKEN": "",
+    "KBL_APP_DEVICE_TOKEN": "",
+    "KBL_FCM_SERVICE_ACCOUNT_FILE": "",
     "PHOTO_PLATFORM_ROOT": "./watcher_data/pytest-runtime",
     "INCOMING_DIR": "./watcher_data/pytest-runtime/incoming",
     "ORIGINAL_DIR": "./watcher_data/pytest-runtime/original",

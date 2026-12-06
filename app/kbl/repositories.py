@@ -1,10 +1,24 @@
+from datetime import datetime, timezone
+from uuid import UUID
+
 from sqlalchemy import case, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.kbl.mapping import KblMappingError
-from app.kbl.models import KblGame, KblSeason, KblStanding, KblSyncRun, KblTeam
+from app.kbl.models import (
+    KBL_INSTALLATION_ID_UNIQUE, KblDeviceInstallation, KblGame, KblSeason, KblStanding, KblSyncRun, KblTeam,
+)
+
+
+class UnknownKblFavoriteTeamCode(ValueError):
+    pass
+
+
+class KblInstallationIdConflict(ValueError):
+    pass
 
 
 class KblRepository:
@@ -42,6 +56,54 @@ class KblRepository:
 
     def teams(self):
         return self.db.scalars(select(KblTeam).order_by(KblTeam.team_code)).all()
+
+    def upsert_device_installation(
+        self,
+        *,
+        device_id: UUID,
+        installation_id: str,
+        favorite_team_codes: list[str],
+        notifications_enabled: bool,
+        app_version: str,
+    ) -> datetime:
+        """Validate team codes and replace one device's settings in the caller's transaction."""
+        if favorite_team_codes:
+            known = set(self.db.scalars(select(KblTeam.team_code).where(
+                KblTeam.team_code.in_(favorite_team_codes),
+            )))
+            if set(favorite_team_codes) - known:
+                raise UnknownKblFavoriteTeamCode
+
+        now = datetime.now(timezone.utc)
+        table = KblDeviceInstallation.__table__
+        dialect = self.db.get_bind().dialect.name
+        insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[dialect]
+        changes = dict(
+            installation_id=installation_id,
+            favorite_team_codes=favorite_team_codes,
+            notifications_enabled=notifications_enabled,
+            app_version=app_version,
+            updated_at=now,
+            last_seen_at=now,
+        )
+        statement = insert(table).values(device_id=device_id, created_at=now, **changes)
+        try:
+            self.db.execute(statement.on_conflict_do_update(
+                index_elements=[table.c.device_id],
+                set_={key: statement.excluded[key] for key in changes},
+            ))
+        except IntegrityError as exc:
+            original = exc.orig
+            if (
+                getattr(getattr(original, "diag", None), "constraint_name", None) == KBL_INSTALLATION_ID_UNIQUE
+                or (
+                    getattr(original, "sqlite_errorname", None) == "SQLITE_CONSTRAINT_UNIQUE"
+                    and original.args == ("UNIQUE constraint failed: kbl_device_installations.installation_id",)
+                )
+            ):
+                raise KblInstallationIdConflict from None
+            raise
+        return now
 
     def games(self, *, glkey, from_date, to_date, include_non_regular, limit, offset):
         statement = select(KblGame)

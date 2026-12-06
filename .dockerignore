@@ -10,6 +10,8 @@ __pycache__/
 .pytest_cache/
 .coverage
 config/secret/
+**/kbl-fcm-sender.json
+**/kbl-fcm-service-account.json
 PhotoPlatform/
 backup/
 watcher_data/

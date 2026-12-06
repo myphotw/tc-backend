@@ -1,8 +1,13 @@
-from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import (
+    Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, Uuid,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.common.model_base import Base
 from app.common.schema_sync import migration_managed_schema_info
+
+
+KBL_INSTALLATION_ID_UNIQUE = "uq_kbl_device_installations_installation_id"
 
 
 def json_document():
@@ -100,3 +105,20 @@ class KblSyncRun(Base):
     started_at = Column(DateTime(timezone=True), nullable=False)
     finished_at = Column(DateTime(timezone=True))
     areas = Column(json_document(), nullable=False)
+
+
+class KblDeviceInstallation(Base):
+    __tablename__ = "kbl_device_installations"
+    __table_args__ = (
+        UniqueConstraint("installation_id", name=KBL_INSTALLATION_ID_UNIQUE),
+        {"info": migration_managed_schema_info()},
+    )
+
+    device_id = Column(Uuid, primary_key=True)
+    installation_id = Column(String(22), nullable=False)
+    favorite_team_codes = Column(json_document(), nullable=False)
+    notifications_enabled = Column(Boolean, nullable=False)
+    app_version = Column(String(64), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+    last_seen_at = Column(DateTime(timezone=True), nullable=False)

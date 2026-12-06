@@ -16,6 +16,8 @@ env/
 # Secrets
 config/secret/*
 !config/secret/google-vision.example.json
+kbl-fcm-sender.json
+kbl-fcm-service-account.json
 *.pem
 *.key
 *.p12

@@ -1,7 +1,10 @@
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StrictInt, computed_field
+from pydantic import (
+    BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, computed_field, field_validator,
+)
 
 
 class RowResponse(BaseModel):
@@ -99,3 +102,31 @@ class SyncRunResponse(RowResponse):
 class SyncStatusResponse(BaseModel):
     latest_run: SyncRunResponse | None
     last_success: SyncRunResponse | None
+
+
+TeamCode = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=24)]
+# The new-format Android FID is 22 base64url characters with a 0x7 header nibble.
+InstallationId = Annotated[
+    str, StringConstraints(strict=True, min_length=22, max_length=22, pattern=r"^[c-f][A-Za-z0-9_-]{21}$"),
+]
+AppVersion = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=64)]
+
+
+class DeviceInstallationRequest(BaseModel):
+    device_id: UUID
+    installation_id: InstallationId
+    favorite_team_codes: list[TeamCode] = Field(max_length=100)
+    notifications_enabled: StrictBool
+    app_version: AppVersion
+
+    @field_validator("favorite_team_codes")
+    @classmethod
+    def check_unique_team_codes(cls, codes: list[str]) -> list[str]:
+        if len(codes) != len(set(codes)):
+            raise ValueError("favorite_team_codes must not contain duplicates")
+        return codes
+
+
+class DeviceInstallationResponse(BaseModel):
+    success: Literal[True]
+    updated_at: datetime
