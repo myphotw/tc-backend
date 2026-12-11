@@ -1,5 +1,6 @@
 from sqlalchemy import (
-    Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, Uuid,
+    Boolean, CheckConstraint, Column, Date, DateTime, Float, ForeignKey, ForeignKeyConstraint,
+    Index, Integer, JSON, String, Text, UniqueConstraint, Uuid,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -69,6 +70,11 @@ class KblGame(Base):
     raw = Column(json_document(), nullable=False)
     fetched_at = Column(DateTime(timezone=True), nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False)
+    auto_observed_status = Column(String(16))
+    auto_observed_at = Column(DateTime(timezone=True))
+    auto_seen_live = Column(Boolean)
+    auto_scheduled_start_at = Column(DateTime(timezone=True))
+    auto_schedule_revision = Column(Integer)
 
 
 class KblStanding(Base):
@@ -122,3 +128,62 @@ class KblDeviceInstallation(Base):
     created_at = Column(DateTime(timezone=True), nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False)
     last_seen_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class KblPushEvent(Base):
+    __tablename__ = "kbl_push_events"
+    __table_args__ = (
+        ForeignKeyConstraint(["glkey", "gmkey"], ["kbl_games.glkey", "kbl_games.gmkey"]),
+        UniqueConstraint("glkey", "gmkey", "event_type", "schedule_revision", name="uq_kbl_push_game_event"),
+        CheckConstraint(
+            "(event_type IN ('GAME_STARTED', 'GAME_ENDED') AND schedule_revision = 0 AND scheduled_start_at IS NULL)"
+            " OR (event_type IN ('GAME_REMINDER_10', 'GAME_REMINDER_5') AND schedule_revision > 0"
+            " AND scheduled_start_at IS NOT NULL)",
+            name="ck_kbl_push_event_type",
+        ),
+        Index("ix_kbl_push_event_ready", "status", "available_at", "lease_expires_at"),
+        {"info": migration_managed_schema_info()},
+    )
+
+    id = Column(Uuid, primary_key=True)
+    glkey = Column(String(64), nullable=False)
+    gmkey = Column(String(64), nullable=False)
+    event_type = Column(String(16), nullable=False)
+    schedule_revision = Column(Integer, nullable=False, server_default="0")
+    scheduled_start_at = Column(DateTime(timezone=True))
+    game_date = Column(Date, nullable=False)
+    home_team_code = Column(String(24), nullable=False)
+    away_team_code = Column(String(24), nullable=False)
+    detected_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    available_at = Column(DateTime(timezone=True), nullable=False)
+    recipients_selected_at = Column(DateTime(timezone=True))
+    superseded_at = Column(DateTime(timezone=True))
+    status = Column(String(16), nullable=False)
+    attempt_count = Column(Integer, nullable=False)
+    success_count = Column(Integer, nullable=False)
+    failure_count = Column(Integer, nullable=False)
+    uncertain_count = Column(Integer, nullable=False)
+    skipped_count = Column(Integer, nullable=False)
+    claim_id = Column(Uuid)
+    lease_expires_at = Column(DateTime(timezone=True))
+
+
+class KblPushDelivery(Base):
+    __tablename__ = "kbl_push_deliveries"
+    __table_args__ = (
+        Index("ix_kbl_push_delivery_ready", "event_id", "status", "next_attempt_at"),
+        {"info": migration_managed_schema_info()},
+    )
+
+    event_id = Column(Uuid, ForeignKey("kbl_push_events.id"), primary_key=True)
+    # A historical result must survive removal of the device registration.
+    device_id = Column(Uuid, primary_key=True)
+    status = Column(String(16), nullable=False)
+    attempt_count = Column(Integer, nullable=False)
+    next_attempt_at = Column(DateTime(timezone=True), nullable=False)
+    last_error_code = Column(String(64))
+    started_at = Column(DateTime(timezone=True))
+    accepted_at = Column(DateTime(timezone=True))
+    claim_id = Column(Uuid)
+    lease_expires_at = Column(DateTime(timezone=True))

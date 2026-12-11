@@ -58,7 +58,8 @@ base
   -> 20261203_0016 (AstroJournal capture filter snapshots)
   -> 20261205_0017 (KBL data foundation)
   -> 20261205_0018 (KBL standings recent results JSONB)
-  -> 20261206_0019 (KBL device installations, head)
+  -> 20261206_0019 (KBL device installations)
+  -> 20261206_0020 (KBL push observation and outbox, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -291,6 +292,80 @@ and timezone-aware creation, update, and last-seen timestamps. Registration
 writes validate the JSONB codes against `kbl_teams.team_code`. Apply `0019`
 before enabling device registration. Downgrade drops only the new table and
 refuses to proceed if any device registrations exist.
+
+Revision `20261206_0020` adds nullable automatic-observation columns to
+`kbl_games` plus `kbl_push_events` and `kbl_push_deliveries`. It does not backfill
+old games, alter device registrations, or create any alerts. The event key is
+`(glkey, gmkey, event_type, schedule_revision)` and the delivery primary key is
+`(event_id, device_id)`. The revision is zero for started/ended events; a
+reminder uses a positive schedule revision and stores the verified scheduled
+timestamp. A confirmed schedule change supersedes old pending reminders while
+preserving accepted and in-flight delivery history.
+Neither table stores an FID. Downgrade refuses when observation or delivery
+history exists. **Apply `0020` before starting the new Backend, even with both
+KBL job flags disabled.** `GET /api/kbl/games` reads the `KblGame` ORM entity,
+including the new columns; it cannot use the old `0019` schema.
+
+### NAS rollout order for `20261206_0020`
+
+Use only the approved source/image and production migration window. Verify a
+backup/PITR point and the expected database identity first. `deploy.sh` builds
+and smoke-tests `backend` and `upload-worker`, then recreates the services; its
+import smoke test does not apply or verify the database migration. Do not use
+it as the first step for `0020`.
+
+With the **old Backend still running**, run these commands from the NAS shell
+after the reviewed source is in place. The one-shot container uses the newly
+built image and the existing NAS Compose configuration, without starting
+dependencies or replacing the old Backend:
+
+```sh
+cd /volume1/Server/Backend
+compose_nas() {
+  sudo docker compose --project-directory /volume1/Server/Backend \
+    --env-file /volume1/Server/Backend/.env --project-name tc-backend \
+    -f /volume1/Server/Backend/docker-compose.nas.yml "$@"
+}
+
+# Confirm exactly one running Backend container before saving its image.
+backend_id=$(compose_nas ps -q backend) || exit 1
+[ "$(printf '%s\n' "$backend_id" | awk 'NF { n++ } END { print n+0 }')" -eq 1 ] || exit 1
+old_image=$(sudo docker inspect --type container --format '{{.Image}}' "$backend_id") || exit 1
+rollback_tag="tc-backend-backend:rollback-0020-$(date +%Y%m%d-%H%M%S)"
+sudo docker tag "$old_image" "$rollback_tag" || exit 1
+
+compose_nas build backend &&
+compose_nas run --rm --no-deps -T --entrypoint python backend -c \
+  'from app.common.config import settings; print(settings.POSTGRES_HOST, settings.POSTGRES_PORT, settings.POSTGRES_DB)' &&
+compose_nas run --rm --no-deps -T --entrypoint python backend -m scripts.db_migrate status
+```
+
+Review the non-secret configured DB target and `status`: require the expected
+production DB, `VERSIONED`, applied
+`20261206_0019`, `baseline_fingerprint=MATCH`, and script head `20261206_0020`.
+If already on `0020`, verify rather than reapplying. Once authorized:
+
+```sh
+compose_nas run --rm --no-deps -T --entrypoint python backend \
+  -m scripts.db_migrate upgrade 20261206_0020 &&
+compose_nas run --rm --no-deps -T --entrypoint python backend \
+  -m scripts.db_migrate verify
+```
+
+If any step fails, stop before recreating Backend. The old container keeps its
+original image; keep the rollback tag and inspect the migration status without
+automatically downgrading or retrying. Only after `verify` reports
+`database_head=20261206_0020`, replace Backend using the verified image:
+
+```sh
+compose_nas up -d --no-deps --no-build --force-recreate --wait --wait-timeout 120 backend
+```
+
+Confirm Backend health and authenticated `GET /api/kbl/games` first. Keep both
+jobs disabled until explicitly approved. If application rollback is required,
+retag the saved image as `tc-backend-backend:latest` and recreate `backend` with
+the same command; the older code can leave the additive `0020` schema in place.
+No change to the upload, Vision, or Plate Solve service is required for these KBL jobs.
 
 - The capture-date nullable expand migration deliberately contains no
   dual-write, backfill, read-path switch, constraint, or index work. Those

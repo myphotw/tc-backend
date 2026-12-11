@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import logging
+from math import ceil
 from pathlib import Path
 import stat
 from threading import Lock
@@ -39,6 +42,8 @@ class KblFcmError(RuntimeError):
 class FcmTargetFailure:
     input_index: int
     error_code: str
+    delivery_unknown: bool = False
+    retry_after_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,16 @@ def initialize_firebase_app() -> App:
         return app
 
 
+def _prepare_fcm_transport(firebase_admin, messaging, app) -> None:
+    try:
+        from app.kbl.fcm_transport import configure_no_replay_transport
+
+        with _APP_LOCK:
+            configure_no_replay_transport(firebase_admin, messaging, app, KBL_FIREBASE_PROJECT_ID)
+    except Exception as exc:
+        raise _failure("FCM_TRANSPORT_UNSAFE", exc) from None
+
+
 def _message_data(
     title: str | None, body: str | None, data: Mapping[str, str] | None,
 ) -> dict[str, str] | None:
@@ -180,6 +195,46 @@ def _send_error_code(error: Exception | None, messaging, exceptions) -> str:
     return "FCM_SEND_FAILED"
 
 
+def is_valid_installation_id(value: str) -> bool:
+    try:
+        _INSTALLATION_ID.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def _retry_after_confirmed_quota_rejection(error: Exception | None) -> int | None:
+    """An explicit first-attempt HTTP 429 is a rejection, not uncertain delivery."""
+    response = getattr(error, "http_response", None)
+    if response is None or response.status_code != 429 or response.history:
+        return None
+    history = getattr(getattr(response.raw, "retries", None), "history", None)
+    if history != ():
+        # The SDK can retry POSTs itself. An earlier attempt may have succeeded.
+        return None
+    header = response.headers.get("Retry-After", "")
+    if not header:
+        return 60
+    if header.isascii() and header.isdecimal():
+        return max(60, int(header) if len(header) <= 9 else 86_400)
+    try:
+        wait = (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(60, ceil(wait))
+
+
+def _target_failure(index, error, messaging, exceptions) -> FcmTargetFailure:
+    code = _send_error_code(error, messaging, exceptions)
+    quota_error = code == "FCM_QUOTA_EXCEEDED" or (
+        isinstance(error, exceptions.FirebaseError) and error.code == "RESOURCE_EXHAUSTED"
+    )
+    delay = _retry_after_confirmed_quota_rejection(error) if quota_error else None
+    if delay is not None:
+        code = "FCM_QUOTA_EXCEEDED"
+    return FcmTargetFailure(index, code, retry_after_seconds=delay)
+
+
 def send_to_installation(
     installation_id: str,
     *,
@@ -190,7 +245,8 @@ def send_to_installation(
     """Send to the caller's latest FCM-registered FID and return the message ID."""
     app = initialize_firebase_app()
     message = build_message(installation_id, title=title, body=body, data=data)
-    _, _, messaging, exceptions = _load_sdk()
+    firebase_admin, _, messaging, exceptions = _load_sdk()
+    _prepare_fcm_transport(firebase_admin, messaging, app)
     try:
         return messaging.send(message, app=app)
     except Exception as exc:
@@ -202,24 +258,29 @@ def send_to_installations(
     title: str | None = None,
     body: str | None = None,
     data: Mapping[str, str] | None = None,
+    *,
+    android_ttl_seconds: int | None = None,
 ) -> FcmMulticastResult:
     """Send to unique Android FIDs; failures use zero-based first input indices."""
     if not isinstance(installation_ids, Sequence) or isinstance(installation_ids, (str, bytes, bytearray)):
         raise _failure("FCM_INVALID_INSTALLATION_ID")
     first_indices: dict[str, int] = {}
     for index, installation_id in enumerate(installation_ids):
-        try:
-            fid = _INSTALLATION_ID.validate_python(installation_id)
-        except ValidationError:
-            raise _failure("FCM_INVALID_INSTALLATION_ID") from None
-        first_indices.setdefault(fid, index)
+        if not is_valid_installation_id(installation_id):
+            raise _failure("FCM_INVALID_INSTALLATION_ID")
+        first_indices.setdefault(installation_id, index)
     if not first_indices:
         return FcmMulticastResult(0, 0, 0, ())
 
     payload = _message_data(title, body, data)
+    if android_ttl_seconds is not None and (
+        type(android_ttl_seconds) is not int or not 1 <= android_ttl_seconds <= 2_419_200
+    ):
+        raise _failure("FCM_INVALID_MESSAGE")
     try:
         app = initialize_firebase_app()
-        _, _, messaging, exceptions = _load_sdk()
+        firebase_admin, _, messaging, exceptions = _load_sdk()
+        _prepare_fcm_transport(firebase_admin, messaging, app)
     except KblFcmError as exc:
         failures = tuple(FcmTargetFailure(index, exc.code) for index in first_indices.values())
         return FcmMulticastResult(len(first_indices), 0, len(failures), failures)
@@ -230,8 +291,9 @@ def send_to_installations(
         batch = targets[offset:offset + _MAX_MULTICAST_TARGETS]
         try:
             notification = messaging.Notification(title=title, body=body) if title or body else None
+            options = {} if android_ttl_seconds is None else {"android": messaging.AndroidConfig(ttl=android_ttl_seconds)}
             message = messaging.MulticastMessage(
-                fids=[fid for fid, _ in batch], notification=notification, data=payload,
+                fids=[fid for fid, _ in batch], notification=notification, data=payload, **options,
             )
             responses = messaging.send_each_for_multicast(message, app=app).responses
         except Exception as exc:
@@ -239,13 +301,13 @@ def send_to_installations(
         else:
             if isinstance(responses, Sequence) and len(responses) == len(batch):
                 failures.extend(
-                    FcmTargetFailure(index, _send_error_code(response.exception, messaging, exceptions))
+                    _target_failure(index, response.exception, messaging, exceptions)
                     for (_, index), response in zip(batch, responses) if not response.success
                 )
                 continue
             code = "FCM_INVALID_BATCH_RESPONSE"
         # Report a failed chunk without retrying it or discarding other chunks.
         logger.warning("KBL FCM multicast failure code=%s target_count=%d", code, len(batch))
-        failures.extend(FcmTargetFailure(index, code) for _, index in batch)
+        failures.extend(FcmTargetFailure(index, code, delivery_unknown=True) for _, index in batch)
 
     return FcmMulticastResult(len(targets), len(targets) - len(failures), len(failures), tuple(failures))

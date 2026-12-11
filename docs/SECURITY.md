@@ -121,7 +121,8 @@ through the device registration endpoint whenever the callback fires, using
 the same app-generated `device_id` for the same device. The endpoint refreshes
 the registration and replaces the previous FID when it changes. Send callers
 must pass the current stored FID; the sender itself does not store or refresh it.
-There is no public send endpoint or scheduled sender.
+There is no public send endpoint or built-in scheduler. The optional durable
+one-shot jobs are documented in [KBL_API_NOTES.md](KBL_API_NOTES.md#경기-알림-1회-작업-기본-비활성화).
 
 For internal dispatch, `app.kbl.game_notifications.send_game_event_to_favorite_devices()`
 selects a snapshot of devices with notifications enabled and either game team in
@@ -139,8 +140,12 @@ An empty list sends nothing; malformed FID input is rejected before any
 send. A batch-level error marks that batch failed but does not stop later
 batches. Success means FCM accepted the message, not that Android received
 it. If there is no provider response, delivery is unconfirmed, not proof of
-non-delivery. No automatic retry, cross-call event deduplication, or
-registration deletion is performed.
+non-delivery. This multicast helper does not retry, deduplicate across calls,
+or delete registrations. The separate outbox dispatcher can retry only a
+confirmed quota rejection according to the bounded delivery policy.
+The pinned SDK's KBL-only synchronous FCM session disables HTTP replay and
+fails closed if the SDK transport cannot be verified. Outbox messages also
+carry an Android TTL bounded by the event's remaining lifetime.
 
 Initialization alone does not verify remote IAM permissions. On failure the
 module reports a fixed error code and the exception type, without logging

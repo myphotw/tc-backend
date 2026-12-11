@@ -47,6 +47,7 @@ def sdk(monkeypatch):
     )
     exceptions = SimpleNamespace(FirebaseError=FakeFirebaseError)
     monkeypatch.setattr(fcm, "_load_sdk", Mock(return_value=(firebase_admin, credentials, messaging, exceptions)))
+    monkeypatch.setattr(fcm, "_prepare_fcm_transport", Mock())  # Real adapter covered separately.
     return firebase_admin, credentials, messaging
 
 
@@ -249,6 +250,7 @@ def test_multicast_sdk_message_has_fids_and_no_tokens(monkeypatch, configured_ke
 
     app = object()
     monkeypatch.setattr(fcm, "initialize_firebase_app", lambda: app)
+    monkeypatch.setattr(fcm, "_prepare_fcm_transport", Mock())
     send = Mock(return_value=_responses(None, None))
     monkeypatch.setattr(messaging, "send_each_for_multicast", send)
     fids = [_fid(1), _fid(2)]
@@ -320,8 +322,8 @@ def test_multicast_chunk_exception_does_not_skip_next_chunk(sdk, configured_key,
     result = fcm.send_to_installations(fids, data={"body": FIXTURE_CONTENT})
 
     assert (result.target_count, result.success_count, result.failure_count) == (501, 0, 501)
-    assert result.failures[0] == fcm.FcmTargetFailure(0, "FCM_SEND_FAILED")
-    assert result.failures[499] == fcm.FcmTargetFailure(500, "FCM_SEND_FAILED")
+    assert result.failures[0] == fcm.FcmTargetFailure(0, "FCM_SEND_FAILED", delivery_unknown=True)
+    assert result.failures[499] == fcm.FcmTargetFailure(500, "FCM_SEND_FAILED", delivery_unknown=True)
     assert result.failures[500] == fcm.FcmTargetFailure(501, "FCM_QUOTA_EXCEEDED")
     assert messaging.send_each_for_multicast.call_count == 2
     assert "FCM_SEND_FAILED" in caplog.text
@@ -343,9 +345,21 @@ def test_multicast_does_not_guess_at_mismatched_providers_responses(sdk, configu
     firebase_admin.get_app.return_value = SimpleNamespace(project_id="kblnoty")
     messaging.send_each_for_multicast.return_value = _responses(None)
     assert fcm.send_to_installations([_fid(1), _fid(2)], data={"type": "test"}) == fcm.FcmMulticastResult(
-        2, 0, 2, (fcm.FcmTargetFailure(0, "FCM_INVALID_BATCH_RESPONSE"),
-                  fcm.FcmTargetFailure(1, "FCM_INVALID_BATCH_RESPONSE")),
+        2, 0, 2, (fcm.FcmTargetFailure(0, "FCM_INVALID_BATCH_RESPONSE", delivery_unknown=True),
+                  fcm.FcmTargetFailure(1, "FCM_INVALID_BATCH_RESPONSE", delivery_unknown=True)),
     )
+
+
+@pytest.mark.parametrize("history,delay", [((), 90), ((object(),), None), (None, None)])
+def test_multicast_quota_retry_requires_confirmed_first_attempt_429(sdk, configured_key, history, delay):
+    firebase_admin, _, messaging = sdk
+    firebase_admin.get_app.return_value = SimpleNamespace(project_id="kblnoty")
+    error = FakeQuotaExceededError("RESOURCE_EXHAUSTED", FIXTURE_CONTENT)
+    error.http_response = SimpleNamespace(status_code=429, history=[], headers={"Retry-After": "90"},
+                                          raw=SimpleNamespace(retries=SimpleNamespace(history=history)))
+    messaging.send_each_for_multicast.return_value = _responses(error)
+    result = fcm.send_to_installations([FIXTURE_FID], data={"type": "test"})
+    assert result.failures == (fcm.FcmTargetFailure(0, "FCM_QUOTA_EXCEEDED", retry_after_seconds=delay),)
 
 
 def test_nas_compose_exposes_fcm_key_only_to_backend():

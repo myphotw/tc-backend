@@ -34,10 +34,15 @@ def send_game_event_to_favorite_devices(
         raise ValueError("INVALID_KBL_GAME_EVENT")
 
     fids = KblRepository(db).favorite_device_installation_ids(home_team_code, away_team_code)
-    return send_to_installations(fids, data={
+    return send_to_installations(fids, data=game_event_data(event_type, game_id, game_date, title, body))
+
+
+def game_event_data(event_type: str, game_id: str, game_date: date, title: str, body: str) -> dict[str, str]:
+    """Shared Android data-only payload for direct and durable dispatch."""
+    return {
         "type": event_type,
         "game_id": game_id,
         "game_date": game_date.isoformat(),
         "title": title,
         "body": body,
-    })
+    }

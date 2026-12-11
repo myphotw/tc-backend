@@ -57,16 +57,19 @@ def test_kbl_upgrade_jsonb_composite_upsert_and_guarded_downgrade(postgresql_eng
         db.commit()
         repo.upsert(KblGame, [map_game(game(scoreH=25, isStarted=1), "REG-1")], fetched_at=now)
         db.commit()
-        rows = db.scalars(select(KblGame).order_by(KblGame.glkey.desc())).all()
+        # Keep this test pinned to 0018; the live ORM also maps 0020 columns.
+        projection = select(KblGame.glkey, KblGame.gmkey, KblGame.game_date,
+                            KblGame.home_score, KblGame.away_score, KblGame.raw)
+        rows = db.execute(projection.order_by(KblGame.glkey.desc())).all()
         assert {(row.glkey, row.gmkey) for row in rows} == {("REG-1", "G1"), ("OTHER", "G1")}
-        selected = db.get(KblGame, ("REG-1", "G1"))
+        selected = db.execute(projection.where(KblGame.glkey == "REG-1", KblGame.gmkey == "G1")).one()
         assert (selected.game_date, selected.home_score) == (date(2026, 12, 5), 25)
         assert selected.raw["scoreA"] == "" and selected.away_score is None
 
     with pytest.raises(DBAPIError, match="KBL data exists"):
         _downgrade(engine)
     with Session(engine) as db:
-        assert db.get(KblGame, ("REG-1", "G1")).home_score == 25
+        assert db.scalar(select(KblGame.home_score).where(KblGame.glkey == "REG-1", KblGame.gmkey == "G1")) == 25
 
 
 def test_kbl_last_record_migrates_legacy_text_and_round_trips_jsonb_array(postgresql_engine, migration_engine_factory):

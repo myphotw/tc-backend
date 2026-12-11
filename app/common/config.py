@@ -1,7 +1,7 @@
 from pathlib import Path
 from secrets import compare_digest
 
-from pydantic import SecretStr, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     KBL_APP_READ_TOKEN: SecretStr | None = None
     KBL_APP_DEVICE_TOKEN: SecretStr | None = None
     KBL_FCM_SERVICE_ACCOUNT_FILE: str | None = None
+    KBL_GAME_WATCH_ENABLED: bool = False
+    KBL_PUSH_DISPATCH_ENABLED: bool = False
+    KBL_GAME_REMINDERS_ENABLED: bool = False
+    KBL_GAME_MAX_OBSERVATION_GAP_SECONDS: int = Field(default=300, gt=0, le=3600)
+    KBL_PUSH_EVENT_TTL_SECONDS: int = Field(default=600, gt=0, le=3600)
+    KBL_PUSH_BATCH_SIZE: int = Field(default=50, ge=1, le=500)
 
     PHOTO_PLATFORM_ROOT: str = "./PhotoPlatform"
     INCOMING_DIR: str | None = None

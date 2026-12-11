@@ -58,8 +58,7 @@ class KblRepository:
     def teams(self):
         return self.db.scalars(select(KblTeam).order_by(KblTeam.team_code)).all()
 
-    def favorite_device_installation_ids(self, home_team_code: str, away_team_code: str) -> list[str]:
-        """Return a stable snapshot of opted-in FIDs without changing registrations."""
+    def _favorite_device_select(self, home_team_code, away_team_code):
         table = KblDeviceInstallation.__table__
         fid = table.c.installation_id
         codes = (home_team_code, away_team_code)
@@ -74,14 +73,26 @@ class KblRepository:
             matches_team = select(favorites.c.value).where(favorites.c.value.in_(codes)).exists()
         else:
             raise NotImplementedError("KBL favorite-device lookup requires PostgreSQL or SQLite")
-        statement = (
-            select(fid)
+        return (
+            select(table.c.device_id, fid)
             .where(table.c.notifications_enabled.is_(True), func.trim(fid) != "", matches_team)
-            .distinct()
-            .order_by(fid)
         )
+
+    def favorite_device_installation_ids(self, home_team_code: str, away_team_code: str) -> list[str]:
+        """Return a stable snapshot of opted-in FIDs without changing registrations."""
+        fid = KblDeviceInstallation.__table__.c.installation_id
+        statement = self._favorite_device_select(home_team_code, away_team_code).with_only_columns(fid)
         with self.db.no_autoflush:
-            return list(self.db.scalars(statement))
+            return list(self.db.scalars(statement.distinct().order_by(fid)))
+
+    def favorite_device_targets(self, home_team_code: str, away_team_code: str, *, device_ids=None):
+        """Return (device UUID, latest FID) using the same opt-in and favorite filter."""
+        device_id = KblDeviceInstallation.__table__.c.device_id
+        statement = self._favorite_device_select(home_team_code, away_team_code)
+        if device_ids is not None:
+            statement = statement.where(device_id.in_(device_ids))
+        with self.db.no_autoflush:
+            return [tuple(row) for row in self.db.execute(statement.order_by(device_id))]
 
     def upsert_device_installation(
         self,
