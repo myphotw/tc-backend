@@ -59,7 +59,8 @@ base
   -> 20261205_0017 (KBL data foundation)
   -> 20261205_0018 (KBL standings recent results JSONB)
   -> 20261206_0019 (KBL device installations)
-  -> 20261206_0020 (KBL push observation and outbox, head)
+  -> 20261206_0020 (KBL push observation and outbox)
+  -> 20261213_0021 (KBL 60-, 30-, and 15-minute reminder types, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -306,13 +307,69 @@ history exists. **Apply `0020` before starting the new Backend, even with both
 KBL job flags disabled.** `GET /api/kbl/games` reads the `KblGame` ORM entity,
 including the new columns; it cannot use the old `0019` schema.
 
+### NAS rollout for `20261213_0021`
+
+`0021` replaces only the Outbox event-type check constraint. It adds the
+60-, 30- and 15-minute reminder types without rewriting or deleting any
+existing event, delivery, game, or device data. Downgrade to `0020` restores
+the old constraint, but refuses if any new-type event exists, including
+superseded and expired events.
+
+Use the deployment procedure below when moving from `0020` to `0021`.
+Do not run an older dispatcher against a queue that may contain the newly
+allowed event types. Keep the KBL jobs paused on an application rollback;
+do not delete history or force a schema downgrade.
+
+### Current NAS deployment procedure
+
+Before deployment, review the pending revisions, DB target, backup/PITR point,
+lock impact and compatibility with the still-running Backend and Worker.
+In DSM **Control Panel → Task Scheduler**, disable both **KBL Game Watch**
+and **KBL Push Dispatcher**, and confirm that already-started runs have exited.
+The script cannot inspect or change DSM tasks. The confirmation option is
+the operator's acknowledgement, not an automatic check or a pause command.
+Do not start KBL jobs manually while deployment is running.
+
+```sh
+cd /volume1/Server/Backend
+./deploy.sh --check
+./deploy.sh --confirm-dsm-kbl-stopped
+```
+
+`--check` does not require the acknowledgement and does not run migrations.
+For a deployment, an absent acknowledgement aborts before any migration.
+After recording existing containers and rollback image tags, the script
+fast-forwards source, builds Backend and Upload Worker, and runs both import
+checks. It then stops the existing `kbl-automation`, if any, and confirms no
+automation container is active before invoking the new Backend image's one-shot
+`python -m scripts.db_migrate upgrade head` and `verify`. Verification compares
+the applied database revision with that image's single Alembic head. Only
+then are Backend and Worker recreated, followed by automation on the new
+image in its saved mode (`compare` or `active`) if it was running at the start.
+The final health check includes automation when it was recreated.
+
+| Failure | Recovery and final state |
+| --- | --- |
+| Existing automation could not be stopped or its stop could not be verified | No migration or service rollout. Verify the saved container is still healthy with the original image and mode; if it is stopped, start that exact container and verify it. If recovery cannot be verified, the script reports that manual recovery is required. |
+| `upgrade head` or `verify` fails | The existing Backend and Worker containers are left in place and their image tags are restored. Automation remains stopped. Check the actual database revision with `status` from the approved new image before deciding on a fix or retry; some revisions may already have committed. |
+| Backend/Worker rollout, new automation recreation, or final health check fails after migration | Stop any automation that started, then restore Backend and Worker from their saved images. Do not start or recreate the old automation. If any stop or rollback cannot be verified, the script reports that manual recovery is required. |
+
+The script never downgrades the database and never re-enables the DSM tasks.
+During the transition to the new automation service, leave the old jobs
+disabled even after a successful deployment. If automation had not already
+been running, bring it up separately in comparison mode before activation.
+
 ### NAS rollout order for `20261206_0020`
 
+This section records the historical manual `0020` rollout and its expected
+script head. It is not the current deployment procedure; use the section
+above for `deploy.sh` and the current head.
+
 Use only the approved source/image and production migration window. Verify a
-backup/PITR point and the expected database identity first. `deploy.sh` builds
-and smoke-tests `backend` and `upload-worker`, then recreates the services; its
-import smoke test does not apply or verify the database migration. Do not use
-it as the first step for `0020`.
+backup/PITR point and the expected database identity first. The original
+`0020` rollout invoked the following migration commands separately;
+the current `deploy.sh` invokes its migration and verification steps after
+the import checks and before recreating services.
 
 With the **old Backend still running**, run these commands from the NAS shell
 after the reviewed source is in place. The one-shot container uses the newly

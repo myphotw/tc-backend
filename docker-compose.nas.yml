@@ -70,6 +70,41 @@ services:
       timeout: 5s
       retries: 10
 
+  kbl-automation:
+    image: ${KBL_AUTOMATION_IMAGE:-tc-backend-backend:latest}
+    profiles: ["kbl-automation"]
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "15432"
+      KBL_FCM_SERVICE_ACCOUNT_FILE: /run/secrets/kbl-fcm-service-account.json
+      KBL_AUTOMATION_MODE: ${KBL_AUTOMATION_MODE:-compare}
+      KBL_GAME_WATCH_ENABLED: "true"
+      KBL_PUSH_DISPATCH_ENABLED: "true"
+      KBL_GAME_REMINDERS_ENABLED: "true"
+    labels:
+      io.tc-backend.kbl-automation-mode: ${KBL_AUTOMATION_MODE:-compare}
+    volumes:
+      - type: bind
+        source: /volume1/Server/Secrets/KBLFirebase/kbl-fcm-sender.json
+        target: /run/secrets/kbl-fcm-service-account.json
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 2m
+    command: ["python", "-m", "scripts.run_kbl_automation"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "scripts.run_kbl_automation", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
 
   upload-worker:
     <<: *app-base

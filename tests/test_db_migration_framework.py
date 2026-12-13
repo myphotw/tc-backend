@@ -85,9 +85,9 @@ class DatabaseMigrationFrameworkTests(unittest.TestCase):
     def test_revision_graph_has_single_kbl_push_outbox_head(self) -> None:
         checks = verify_revision_graph(build_alembic_config())
 
-        self.assertIn("single_head=20261206_0020", checks)
+        self.assertIn("single_head=20261213_0021", checks)
         self.assertIn(f"baseline={BASELINE_REVISION}", checks)
-        self.assertIn("revision_count=20", checks)
+        self.assertIn("revision_count=21", checks)
 
     def test_alembic_config_contains_no_database_url(self) -> None:
         content = (PROJECT_ROOT / "alembic.ini").read_text(encoding="utf-8")

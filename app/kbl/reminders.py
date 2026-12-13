@@ -1,12 +1,13 @@
 """Verified KBL scheduled start parsing and non-overlapping reminder windows."""
 
 from datetime import date, datetime, time, timedelta, timezone
+from itertools import pairwise
 import re
 
 from app.kbl.services import KST
 
 
-REMINDER_MINUTES = {"GAME_REMINDER_10": 10, "GAME_REMINDER_5": 5}
+REMINDER_MINUTES = {f"GAME_REMINDER_{minutes}": minutes for minutes in (60, 30, 15, 10, 5)}
 _HHMM = re.compile(r"(?:[01][0-9]|2[0-3])[0-5][0-9]")
 _YYYYMMDD = re.compile(r"[0-9]{8}")
 
@@ -30,10 +31,10 @@ def scheduled_start_utc(game_date: date, game_start: str | None) -> datetime | N
 
 def reminder_windows(start: datetime, observed_at: datetime):
     """Only schedule thresholds not yet passed; existing rows can send until expiry."""
-    for event_type, minutes in REMINDER_MINUTES.items():
+    for minutes, next_minutes in pairwise((*REMINDER_MINUTES.values(), 0)):
         available_at = start - timedelta(minutes=minutes)
         if observed_at <= available_at:
-            yield event_type, available_at, available_at + timedelta(minutes=5)
+            yield f"GAME_REMINDER_{minutes}", available_at, start - timedelta(minutes=next_minutes)
 
 
 def reminder_text(event_type: str, start: datetime, home: str, away: str) -> tuple[str, str]:

@@ -26,7 +26,7 @@ class KblRepository:
     def __init__(self, db: Session):
         self.db = db
 
-    def upsert(self, model, rows, *, fetched_at):
+    def upsert(self, model, rows, *, fetched_at, only_if_newer=False):
         """The caller owns the transaction; validate a complete response before writing."""
         table = model.__table__
         keys = tuple(column.key for column in table.primary_key)
@@ -50,7 +50,10 @@ class KblRepository:
                            for key in ("raw", "phase", "is_first_team"))), statement.excluded.updated_at),
                     else_=table.c.updated_at,
                 )
-            self.db.execute(statement.on_conflict_do_update(index_elements=keys, set_=changes))
+            self.db.execute(statement.on_conflict_do_update(
+                index_elements=keys, set_=changes,
+                where=table.c.fetched_at < statement.excluded.fetched_at if only_if_newer else None,
+            ))
 
     def seasons(self):
         return self.db.scalars(select(KblSeason).order_by(KblSeason.starts_on.desc(), KblSeason.glkey)).all()

@@ -28,9 +28,24 @@ def test_midnight_windows_and_late_detection():
     assert list(reminder_windows(start, five + timedelta(seconds=1))) == []
 
 
-def test_reminder_text_uses_official_names_and_korean_local_time():
+@pytest.mark.parametrize("index", range(5))
+def test_all_five_reminder_windows_are_contiguous_and_not_backfilled(index):
+    start = scheduled_start_utc(date(2026, 12, 12), "0003")
+    boundaries = [60, 30, 15, 10, 5, 0]
+    expected = [
+        (f"GAME_REMINDER_{lead}", start - timedelta(minutes=lead), start - timedelta(minutes=cutoff))
+        for lead, cutoff in zip(boundaries, boundaries[1:])
+    ]
+    available_at, expires_at = expected[index][1:]
+    assert list(reminder_windows(start, available_at)) == expected[index:]
+    assert list(reminder_windows(start, available_at + timedelta(microseconds=1))) == expected[index + 1:]
+    assert list(reminder_windows(start, expires_at)) == expected[index + 1:]
+
+
+@pytest.mark.parametrize("minutes", [60, 30, 15, 10, 5])
+def test_reminder_text_uses_official_names_and_korean_local_time(minutes):
     start = scheduled_start_utc(date(2026, 12, 12), "1930")
-    assert reminder_text("GAME_REMINDER_10", start, "서울 SK 나이츠", "부산 KCC 이지스") == (
-        "응원팀 경기 10분 전",
-        "서울 SK 나이츠 vs 부산 KCC 이지스\n오후 7시 30분 경기 시작 예정입니다. 약 10분 후 시작됩니다.",
+    assert reminder_text(f"GAME_REMINDER_{minutes}", start, "서울 SK 나이츠", "부산 KCC 이지스") == (
+        f"응원팀 경기 {minutes}분 전",
+        f"서울 SK 나이츠 vs 부산 KCC 이지스\n오후 7시 30분 경기 시작 예정입니다. 약 {minutes}분 후 시작됩니다.",
     )

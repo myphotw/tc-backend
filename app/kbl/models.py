@@ -137,8 +137,8 @@ class KblPushEvent(Base):
         UniqueConstraint("glkey", "gmkey", "event_type", "schedule_revision", name="uq_kbl_push_game_event"),
         CheckConstraint(
             "(event_type IN ('GAME_STARTED', 'GAME_ENDED') AND schedule_revision = 0 AND scheduled_start_at IS NULL)"
-            " OR (event_type IN ('GAME_REMINDER_10', 'GAME_REMINDER_5') AND schedule_revision > 0"
-            " AND scheduled_start_at IS NOT NULL)",
+            " OR (event_type IN ('GAME_REMINDER_60', 'GAME_REMINDER_30', 'GAME_REMINDER_15',"
+            " 'GAME_REMINDER_10', 'GAME_REMINDER_5') AND schedule_revision > 0 AND scheduled_start_at IS NOT NULL)",
             name="ck_kbl_push_event_type",
         ),
         Index("ix_kbl_push_event_ready", "status", "available_at", "lease_expires_at"),

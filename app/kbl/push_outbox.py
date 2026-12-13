@@ -312,7 +312,8 @@ def _record_failure(delivery, failure, now, expires_at):
 
 def dispatch_next(session_factory, *, batch_size: int, clock=lambda: datetime.now(timezone.utc),
                   sender=send_to_installations, reminders_enabled: bool = True,
-                  reminder_max_age: timedelta = timedelta(minutes=5)) -> bool:
+                  reminder_max_age: timedelta = timedelta(minutes=5),
+                  before_send=None) -> bool:
     """Perform at most one batch. No database transaction spans the network call."""
     with session_factory.begin() as db:
         worked, claim = claim_next_batch(db, now=clock(), batch_size=batch_size, reminders_enabled=reminders_enabled)
@@ -322,6 +323,10 @@ def dispatch_next(session_factory, *, batch_size: int, clock=lambda: datetime.no
         batch = begin_batch_send(db, claim, now=clock(), reminder_max_age=reminder_max_age)
     if batch is None:
         return True
+    if before_send is not None:
+        # On lost leadership leave the committed SENDING reservation to the
+        # existing lease/UNCERTAIN policy rather than starting an external call.
+        before_send()
     now = clock()
     ttl_seconds = floor((batch.expires_at - now).total_seconds())
     not_sent = now >= batch.send_before or ttl_seconds < 1

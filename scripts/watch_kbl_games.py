@@ -11,7 +11,7 @@ from app.common.config import settings
 from app.kbl.clients import KblClient, KblProviderError
 from app.kbl.game_watch import poll_games
 from app.kbl.mapping import KblMappingError
-from app.kbl.sync_lock import try_kbl_sync_lock
+from app.kbl.sync_lock import try_kbl_sync_lock, try_legacy_kbl_job_lock
 
 
 def main(argv=None) -> int:
@@ -24,6 +24,9 @@ def main(argv=None) -> int:
     client = KblClient()
     try:
         with engine.begin() as connection, SessionLocal() as db:
+            if not try_legacy_kbl_job_lock(connection):
+                print("KBL_AUTOMATION_OWNS_JOBS")
+                return 0
             if not try_kbl_sync_lock(connection):
                 print("KBL_SYNC_ALREADY_RUNNING")
                 return 0

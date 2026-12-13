@@ -6,7 +6,7 @@ from uuid import UUID
 
 from alembic import command
 import pytest
-from sqlalchemy import func, inspect, select, update
+from sqlalchemy import func, inspect, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -26,6 +26,8 @@ from tests.test_kbl import game, season
 pytestmark = pytest.mark.postgresql_integration
 PREVIOUS = "20261206_0019"
 REVISION = "20261206_0020"
+REMINDER_REVISION = "20261213_0021"
+REMINDER_LEADS = (60, 30, 15, 10, 5)
 NOW = datetime(2026, 12, 6, 8, tzinfo=timezone.utc)
 TODAY = date(2026, 12, 6)
 GAP = timedelta(minutes=5)
@@ -48,6 +50,12 @@ def outbox_db(legacy_kbl):
     return engine, sessionmaker(bind=engine, autoflush=False)
 
 
+@pytest.fixture
+def reminder_db(outbox_db, migration_engine_factory):
+    run_with_engine_patch(migration_engine_factory, lambda: run_upgrade(REMINDER_REVISION))
+    return outbox_db
+
+
 def _fixture_game(started=0, ended=0):
     return game(gameDate="20261206", isStarted=started, isEnded=ended)
 
@@ -63,11 +71,11 @@ def _count(db):
     return db.scalar(select(func.count()).select_from(KblPushEvent))
 
 
-def _downgrade(engine):
+def _downgrade(engine, revision=PREVIOUS):
     with engine.begin() as connection:
         config = build_alembic_config()
         config.attributes["connection"] = connection
-        command.downgrade(config, PREVIOUS)
+        command.downgrade(config, revision)
 
 
 def _manual(db, now, started, ended):
@@ -222,8 +230,8 @@ def _assert_end_dispatch(factory, ending):
     sender.assert_called_once()
 
 
-def test_confirmed_end_supersedes_pending_start_atomically(outbox_db):
-    _, factory = outbox_db
+def test_confirmed_end_supersedes_pending_start_atomically(reminder_db):
+    _, factory = reminder_db
     _seed_started(factory)
     ending = NOW + timedelta(seconds=90)
     with factory.begin() as db:
@@ -299,9 +307,88 @@ def _scheduled_events(db):
     }
 
 
+def test_0021_round_trip_preserves_0020_event_and_delivery_data(outbox_db, migration_engine_factory):
+    engine, factory = outbox_db
+    _seed_reminder_recipients(factory)
+    with factory.begin() as db:
+        assert _reminder_poll(db, NOW) == 2  # Both kinds supported in 0020.
+    sender = Mock(return_value=FcmMulticastResult(1, 1, 0, ()))
+    assert dispatch_next(factory, batch_size=50, clock=lambda: NOW, sender=sender)
+    sender.assert_called_once()
+
+    def snapshot():
+        with engine.connect() as connection:
+            return (
+                connection.execute(select(KblPushEvent.__table__).order_by(KblPushEvent.id)).all(),
+                connection.execute(select(KblPushDelivery.__table__).order_by(KblPushDelivery.event_id)).all(),
+            )
+
+    before = snapshot()
+    run_with_engine_patch(migration_engine_factory, lambda: run_upgrade(REMINDER_REVISION))
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == REMINDER_REVISION
+    assert snapshot() == before
+    _downgrade(engine, REVISION)
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == REVISION
+    assert snapshot() == before
+    with pytest.raises(IntegrityError, match="ck_kbl_push_event_type"), factory.begin() as db:
+        _reminder_poll(db, NOW + timedelta(seconds=30), wire="1830")
+    assert snapshot() == before
+
+
+def test_0021_downgrade_refuses_even_terminal_new_reminder_rows(reminder_db):
+    engine, factory = reminder_db
+    with factory.begin() as db:
+        assert _reminder_poll(db, NOW, wire="1800") == 5
+        assert _reminder_poll(db, NOW + timedelta(seconds=30), started=1, wire="1800") == 1
+        assert all(event.status == "SUPERSEDED" for event in _scheduled_events(db).values())
+    with pytest.raises(DBAPIError, match="Expanded KBL reminder data exists; refusing downgrade"):
+        _downgrade(engine, REVISION)
+    with factory() as db:
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == REMINDER_REVISION
+        assert set(_scheduled_events(db)) == {(f"GAME_REMINDER_{lead}", 1) for lead in REMINDER_LEADS}
+        assert all(event.status == "SUPERSEDED" for event in _scheduled_events(db).values())
+
+
+@pytest.mark.parametrize("send_sixty", [True, False])
+def test_all_five_reminders_start_at_their_boundary_and_use_window_ttl(reminder_db, send_sixty):
+    _, factory = reminder_db
+    _seed_reminder_recipients(factory)
+    tipoff = NOW + timedelta(hours=1)  # 18:00 KST.
+    with factory.begin() as db:
+        assert _reminder_poll(db, NOW - timedelta(seconds=1), wire="1800") == 5
+    sender = Mock(return_value=FcmMulticastResult(1, 1, 0, ()))
+    assert not dispatch_next(factory, batch_size=50, clock=lambda: NOW - timedelta(seconds=1), sender=sender)
+    assert not dispatch_next(factory, batch_size=50, clock=lambda: NOW, sender=sender, reminders_enabled=False)
+    sender.assert_not_called()
+    for lead, cutoff in zip(REMINDER_LEADS, (*REMINDER_LEADS[1:], 0)):
+        available = tipoff - timedelta(minutes=lead)
+        expires = tipoff - timedelta(minutes=cutoff)
+        kind = f"GAME_REMINDER_{lead}"
+        with factory.begin() as db:
+            assert _reminder_poll(db, available, wire="1800") == 0
+            event = _scheduled_events(db)[kind, 1]
+            assert (event.available_at, event.expires_at) == (available, expires)
+        if lead == 60 and not send_sixty:
+            continue
+        if lead == 30 and not send_sixty:
+            assert dispatch_next(factory, batch_size=50, clock=lambda: available, sender=sender)
+            sender.assert_not_called()  # The expired 60-minute event was handled first.
+        assert dispatch_next(factory, batch_size=50, clock=lambda: available, sender=sender)
+        assert sender.call_args.kwargs["data"]["type"] == kind
+        assert sender.call_args.kwargs["android_ttl_seconds"] == (lead - cutoff) * 60
+        assert not dispatch_next(factory, batch_size=50, clock=lambda: available, sender=sender)
+    assert sender.call_count == (5 if send_sixty else 4)
+    with factory() as db:
+        events = _scheduled_events(db)
+        assert len(events) == 5
+        assert events["GAME_REMINDER_60", 1].status == ("COMPLETE" if send_sixty else "EXPIRED")
+
+
 @pytest.mark.parametrize("send_ten", [True, False])
-def test_reminder_windows_are_independent_and_wait_until_available(outbox_db, send_ten):
-    _, factory = outbox_db
+def test_reminder_windows_are_independent_and_wait_until_available(reminder_db, send_ten):
+    _, factory = reminder_db
     before = NOW - timedelta(minutes=1)  # 16:59 KST; tip-off at 17:10.
     five = NOW + timedelta(minutes=5)
     _seed_reminder_recipients(factory)
@@ -336,38 +423,39 @@ def test_reminder_windows_are_independent_and_wait_until_available(outbox_db, se
         assert events["GAME_REMINDER_5", 1].status == "COMPLETE"
 
 
-def test_schedule_change_rolls_back_atomically_and_rejects_old_claim(outbox_db):
-    _, factory = outbox_db
+def test_schedule_change_rolls_back_atomically_and_rejects_old_claim(reminder_db):
+    _, factory = reminder_db
     _seed_reminder_recipients(factory)
     with factory.begin() as db:
-        assert _reminder_poll(db, NOW) == 2
+        assert _reminder_poll(db, NOW, wire="1800") == 5
         _, claim = claim_next_batch(db, now=NOW, batch_size=50)
     changed = NOW + timedelta(seconds=30)
     with pytest.raises(IntegrityError), factory.begin() as db:
-        assert _reminder_poll(db, changed, wire="1730") == 2
+        assert _reminder_poll(db, changed, wire="1830") == 5
         db.execute(update(KblGame).where(KblGame.gmkey == "G1").values(game_date=None))
     with factory.begin() as db:
         assert db.get(KblPushEvent, claim.event_id).claim_id == claim.claim_id
-        assert _reminder_poll(db, changed, wire="1730") == 2
+        assert _reminder_poll(db, changed, wire="1830") == 5
     with factory.begin() as db:
         assert begin_batch_send(db, claim, now=changed) is None
         events = _scheduled_events(db)
-        for kind in ("GAME_REMINDER_10", "GAME_REMINDER_5"):
+        for lead in REMINDER_LEADS:
+            kind = f"GAME_REMINDER_{lead}"
             assert events[kind, 1].status == "SUPERSEDED"
             assert events[kind, 2].status == "PENDING"
         old = db.get(KblPushDelivery, (claim.event_id, UUID(int=9)))
         assert old.status == "SKIPPED" and old.claim_id is None
 
 
-def test_rescheduling_keeps_accepted_ten_and_supersedes_old_five(outbox_db):
-    _, factory = outbox_db
+def test_rescheduling_keeps_accepted_ten_and_supersedes_old_five(reminder_db):
+    _, factory = reminder_db
     _seed_reminder_recipients(factory)
     with factory.begin() as db:
         assert _reminder_poll(db, NOW) == 2
     sender = Mock(return_value=FcmMulticastResult(1, 1, 0, ()))
     assert dispatch_next(factory, batch_size=50, clock=lambda: NOW, sender=sender)
     with factory.begin() as db:
-        assert _reminder_poll(db, NOW + timedelta(minutes=1), wire="1730") == 2
+        assert _reminder_poll(db, NOW + timedelta(minutes=1), wire="1830") == 5
         events = _scheduled_events(db)
         assert events["GAME_REMINDER_10", 1].success_count == 1
         assert events["GAME_REMINDER_5", 1].status == "SUPERSEDED"
@@ -375,8 +463,8 @@ def test_rescheduling_keeps_accepted_ten_and_supersedes_old_five(outbox_db):
         assert db.get(KblPushDelivery, (events["GAME_REMINDER_10", 1].id, UUID(int=9))).status == "ACCEPTED"
 
 
-def test_rescheduling_during_send_preserves_inflight_delivery(outbox_db):
-    _, factory = outbox_db
+def test_rescheduling_during_send_preserves_inflight_delivery(reminder_db):
+    _, factory = reminder_db
     _seed_reminder_recipients(factory)
     with factory.begin() as db:
         assert _reminder_poll(db, NOW) == 2
@@ -384,7 +472,7 @@ def test_rescheduling_during_send_preserves_inflight_delivery(outbox_db):
     def reschedule_while_sending(*args, **kwargs):
         changed = NOW + timedelta(seconds=30)
         with factory.begin() as db:
-            assert _reminder_poll(db, changed, wire="1730") == 2
+            assert _reminder_poll(db, changed, wire="1830") == 5
             events = _scheduled_events(db)
             ten = events["GAME_REMINDER_10", 1]
             assert ten.status == "PROCESSING" and ten.superseded_at == changed
@@ -402,9 +490,11 @@ def test_rescheduling_during_send_preserves_inflight_delivery(outbox_db):
         assert db.get(KblPushDelivery, (ten.id, UUID(int=9))).status == "ACCEPTED"
 
 
-@pytest.mark.parametrize("invalid", [{"started": None}, {"wire": ""}, {"omitted": True}, {"started": 1}])
-def test_unverifiable_schedule_or_early_start_cancels_reminders(outbox_db, invalid):
-    _, factory = outbox_db
+@pytest.mark.parametrize("invalid", [
+    {"started": None}, {"wire": ""}, {"omitted": True}, {"started": 1}, {"started": 1, "ended": 1},
+])
+def test_unverifiable_schedule_or_early_start_cancels_reminders(reminder_db, invalid):
+    _, factory = reminder_db
     _seed_reminder_recipients(factory)
     late = NOW + timedelta(minutes=1)  # The 10-minute threshold was missed.
     with factory.begin() as db:
@@ -415,11 +505,11 @@ def test_unverifiable_schedule_or_early_start_cancels_reminders(outbox_db, inval
         assert _scheduled_events(db)["GAME_REMINDER_5", 1].status == "SUPERSEDED"
 
 
-def test_reminder_reschedule_serializes_with_two_dispatchers(outbox_db, monkeypatch):
-    engine, factory = outbox_db
+def test_reminder_reschedule_serializes_with_two_dispatchers(reminder_db, monkeypatch):
+    engine, factory = reminder_db
     _seed_reminder_recipients(factory)
     with factory.begin() as db:
-        assert _reminder_poll(db, NOW) == 2
+        assert _reminder_poll(db, NOW, wire="1800") == 5
     changed = NOW + timedelta(seconds=30)
     ready = Event()
     supersede = game_watch.supersede_game_reminders
@@ -431,7 +521,7 @@ def test_reminder_reschedule_serializes_with_two_dispatchers(outbox_db, monkeypa
     def reschedule():
         with engine.begin() as lock, factory.begin() as db:
             assert try_kbl_sync_lock(lock)
-            return _reminder_poll(db, changed, wire="1730")
+            return _reminder_poll(db, changed, wire="1830")
 
     def dispatch_competitor():
         with factory.begin() as db:
@@ -445,19 +535,21 @@ def test_reminder_reschedule_serializes_with_two_dispatchers(outbox_db, monkeypa
             change = workers.submit(reschedule)
             assert ready.wait(timeout=8)
             assert workers.submit(dispatch_competitor).result(timeout=8) == (False, None)
-        assert change.result(timeout=8) == 2
+        assert change.result(timeout=8) == 5
     with factory.begin() as db:
         assert begin_batch_send(db, claim, now=changed) is None
-        assert _scheduled_events(db)["GAME_REMINDER_10", 2].status == "PENDING"
+        assert _scheduled_events(db)["GAME_REMINDER_60", 2].status == "PENDING"
 
 
-def test_stale_observation_cannot_send_a_queued_reminder(outbox_db):
-    _, factory = outbox_db
+def test_stale_observation_cannot_send_a_queued_reminder(reminder_db):
+    _, factory = reminder_db
     _seed_reminder_recipients(factory)
     with factory.begin() as db:
-        assert _reminder_poll(db, NOW - timedelta(minutes=6)) == 2
+        assert _reminder_poll(db, NOW - timedelta(minutes=4)) == 2
     sender = Mock()
-    assert dispatch_next(factory, batch_size=50, clock=lambda: NOW, sender=sender)
+    assert dispatch_next(
+        factory, batch_size=50, clock=lambda: NOW, sender=sender, reminder_max_age=timedelta(minutes=3),
+    )
     sender.assert_not_called()
     with factory() as db:
         assert _scheduled_events(db)["GAME_REMINDER_10", 1].status == "SUPERSEDED"

@@ -1,11 +1,10 @@
+from datetime import datetime, timezone
+
 from alembic import command
 import pytest
 from sqlalchemy import inspect, Text, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session
 
-from app.astrojournal.schemas.external_filter import ExternalFilterCreate
-from app.astrojournal.services.external_filter_service import ExternalFilterService
 from scripts.db_migrate import build_alembic_config, run_stamp_baseline, run_upgrade
 from tests.integration.postgresql.support import create_legacy_schema, run_with_engine_patch
 
@@ -51,10 +50,22 @@ def test_external_filter_migration_adds_text_and_reverts_empty_table(postgresql_
 
 def test_downgrade_preserves_deleted_external_filter_rows(postgresql_engine, migration_engine_factory):
     _upgrade(postgresql_engine, migration_engine_factory)
-    with Session(postgresql_engine) as db:
-        filters = ExternalFilterService(db)
-        created = filters.create(ExternalFilterCreate(filter_type="Hα/OIII", product_name="제품명"))
-        filters.soft_delete(str(created.id), expected_revision=1)
+    filter_id = "00000000-0000-0000-0000-000000000001"
+    created_at = datetime(2026, 12, 3, tzinfo=timezone.utc)
+    deleted_at = datetime(2026, 12, 3, 1, tzinfo=timezone.utc)
+    # Seed the tombstone using only the schema available at revision 0014.
+    with postgresql_engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO astro_external_filters
+                (id, filter_type, product_name, revision, created_at, updated_at, deleted_at)
+            VALUES (:id, :filter_type, :product_name, 2, :created_at, :deleted_at, :deleted_at)
+        """), {
+            "id": filter_id,
+            "filter_type": "Hα/OIII",
+            "product_name": "제품명",
+            "created_at": created_at,
+            "deleted_at": deleted_at,
+        })
 
     with pytest.raises(DBAPIError, match="External filter data exists"):
         _downgrade(postgresql_engine)
@@ -62,6 +73,6 @@ def test_downgrade_preserves_deleted_external_filter_rows(postgresql_engine, mig
     with postgresql_engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == REVISION
         assert tuple(connection.execute(text("""
-            SELECT filter_type, product_name, revision
+            SELECT id, filter_type, product_name, revision, created_at, updated_at, deleted_at
             FROM astro_external_filters WHERE deleted_at IS NOT NULL
-        """)).one()) == ("Hα/OIII", "제품명", 2)
+        """)).one()) == (filter_id, "Hα/OIII", "제품명", 2, created_at, deleted_at, deleted_at)

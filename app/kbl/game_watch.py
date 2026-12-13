@@ -57,6 +57,8 @@ def valid_team_pair(home, away) -> bool:
 def persist_observations(
     db: Session, *, glkey: str, rows: list[dict], starts_on: date, ends_on: date,
     now: datetime, max_gap: timedelta, event_ttl: timedelta, reminders_enabled: bool = False,
+    tracked_games: frozenset[str] = frozenset(),
+    present_elsewhere: frozenset[str] = frozenset(),
 ) -> int:
     """Persist a validated poll in the caller's transaction and shared writer lock."""
     today = now.astimezone(KST).date()
@@ -103,7 +105,9 @@ def persist_observations(
                         event_count += _enqueue_event(db, row, kind, now, available_at, expires_at,
                                                       revision=revision, scheduled_start_at=start)
         # Yesterday's rows are fetched for overnight play, not historical alerts.
-        if event_type and (row["game_date"] == today or (row["game_date"] < today and old_status == "LIVE")):
+        if event_type and (row["game_date"] == today or (
+            row["game_date"] < today and (old_status == "LIVE" or gmkey in tracked_games)
+        )):
             inserted = _enqueue_event(db, row, event_type, now, now, now + event_ttl)
             event_count += inserted
             if inserted and event_type == "GAME_ENDED":
@@ -111,7 +115,7 @@ def persist_observations(
 
     for gmkey, (old_status, old_at, seen_live, _, revision) in previous.items():
         # An omitted game is not evidence of a transition; break continuity.
-        if old_status not in ("UNKNOWN", "ENDED") and now > old_at:
+        if gmkey not in present_elsewhere and old_status not in ("UNKNOWN", "ENDED") and now > old_at:
             _update_observation(db, glkey, gmkey, "UNKNOWN", now, seen_live)
             if revision is not None:
                 supersede_game_reminders(db, glkey, gmkey, now=now)
@@ -134,17 +138,9 @@ def _update_observation(db, glkey, gmkey, state, observed_at, seen_live):
     ))
 
 
-def poll_games(
-    db: Session, client: KblClient, *, max_gap: timedelta, event_ttl: timedelta,
-    clock=lambda: datetime.now(timezone.utc),
-    reminders_enabled: bool = False,
-) -> dict:
-    today = clock().astimezone(KST).date()
-    season = active_regular_season([map_season(row) for row in client.seasons()], today)
-    glkey = season["glkey"]
-    starts_on, ends_on = observation_range(season, today, include_tomorrow=reminders_enabled)
+def map_observation_rows(raw_rows, glkey, starts_on, ends_on):
     rows = []
-    for raw in client.games(starts_on, ends_on):
+    for raw in raw_rows:
         if raw.get("glkey") != glkey:
             continue
         if not valid_provider_game_date(raw.get("gameDate")):
@@ -162,6 +158,19 @@ def poll_games(
             raise KblMappingError("game outside requested observation dates")
         row["raw"] = raw
         rows.append(row)
+    return rows
+
+
+def poll_games(
+    db: Session, client: KblClient, *, max_gap: timedelta, event_ttl: timedelta,
+    clock=lambda: datetime.now(timezone.utc),
+    reminders_enabled: bool = False,
+) -> dict:
+    today = clock().astimezone(KST).date()
+    season = active_regular_season([map_season(row) for row in client.seasons()], today)
+    glkey = season["glkey"]
+    starts_on, ends_on = observation_range(season, today, include_tomorrow=reminders_enabled)
+    rows = map_observation_rows(client.games(starts_on, ends_on), glkey, starts_on, ends_on)
     now = clock()
     if now.astimezone(KST).date() != today:
         return {"status": "DATE_ROLLOVER", "observed": 0, "queued": 0}

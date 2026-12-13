@@ -362,31 +362,40 @@ def test_multicast_quota_retry_requires_confirmed_first_attempt_429(sdk, configu
     assert result.failures == (fcm.FcmTargetFailure(0, "FCM_QUOTA_EXCEEDED", retry_after_seconds=delay),)
 
 
-def test_nas_compose_exposes_fcm_key_only_to_backend():
+def test_nas_compose_exposes_fcm_key_only_to_backend_and_kbl_automation():
     path = Path(__file__).resolve().parents[1] / "docker-compose.nas.yml"
     compose = yaml.safe_load(path.read_text(encoding="utf-8"))
     services = compose["services"]
     backend = services["backend"]
+    automation = services["kbl-automation"]
     common_environment = compose["x-app-base"]["environment"]
     common_volumes = compose["x-app-base"]["volumes"]
+    credential_variable = "KBL_FCM_SERVICE_ACCOUNT_FILE"
+    credential_path = "/run/secrets/kbl-fcm-service-account.json"
+    fcm_services = {"backend", "kbl-automation"}
+    assert credential_variable not in common_environment
+    assert {name for name, service in services.items() if credential_variable in service["environment"]} == fcm_services
     assert backend["environment"] == {
         **common_environment,
-        "KBL_FCM_SERVICE_ACCOUNT_FILE": "/run/secrets/kbl-fcm-service-account.json",
+        credential_variable: credential_path,
     }
-    assert backend["volumes"] == [*common_volumes, {
+    assert automation["environment"][credential_variable] == credential_path
+    credential_mount = {
         "type": "bind",
         "source": "/volume1/Server/Secrets/KBLFirebase/kbl-fcm-sender.json",
-        "target": "/run/secrets/kbl-fcm-service-account.json",
+        "target": credential_path,
         "read_only": True,
         "bind": {"create_host_path": False},
-    }]
+    }
+    assert backend["volumes"] == [*common_volumes, credential_mount]
+    assert automation["volumes"] == [credential_mount]
     assert common_volumes == [
         "${PHOTO_PLATFORM_HOST_PATH}:/data/PhotoPlatform",
         "${GOOGLE_VISION_CREDENTIAL_HOST}:/run/secrets/google-vision-service-account.json:ro",
     ]
     assert common_environment["GOOGLE_VISION_CREDENTIAL"] == "/run/secrets/google-vision-service-account.json"
     assert "GOOGLE_APPLICATION_CREDENTIALS" not in backend["environment"]
+    assert "GOOGLE_APPLICATION_CREDENTIALS" not in automation["environment"]
     for name, service in services.items():
-        if name != "backend":
-            assert "KBL_FCM_SERVICE_ACCOUNT_FILE" not in service["environment"]
+        if name not in fcm_services:
             assert service["volumes"] == common_volumes

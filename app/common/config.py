@@ -1,5 +1,6 @@
 from pathlib import Path
 from secrets import compare_digest
+from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,6 +31,14 @@ class Settings(BaseSettings):
     KBL_GAME_MAX_OBSERVATION_GAP_SECONDS: int = Field(default=300, gt=0, le=3600)
     KBL_PUSH_EVENT_TTL_SECONDS: int = Field(default=600, gt=0, le=3600)
     KBL_PUSH_BATCH_SIZE: int = Field(default=50, ge=1, le=500)
+    KBL_AUTOMATION_MODE: Literal["compare", "active"] = "compare"
+    KBL_AUTOMATION_PREP_MINUTES: int = Field(default=65, ge=65, le=180)
+    KBL_AUTOMATION_WATCH_SECONDS: int = Field(default=60, gt=0, le=300)
+    KBL_AUTOMATION_IDLE_REFRESH_SECONDS: int = Field(default=21600, gt=0)
+    KBL_AUTOMATION_NEAR_REFRESH_SECONDS: int = Field(default=900, gt=0)
+    KBL_AUTOMATION_RECHECK_SECONDS: int = Field(default=60, gt=0, le=120)
+    KBL_AUTOMATION_OUTBOX_IDLE_RECHECK_SECONDS: int = Field(default=300, gt=0)
+    KBL_AUTOMATION_HORIZON_DAYS: int = Field(default=7, ge=2, le=14)
 
     PHOTO_PLATFORM_ROOT: str = "./PhotoPlatform"
     INCOMING_DIR: str | None = None

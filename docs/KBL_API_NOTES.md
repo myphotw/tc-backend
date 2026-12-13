@@ -79,12 +79,12 @@ FCM을 발송하지 않고 아래 자동 관측 상태도 갱신하지 않는다
 | --- | --- | --- |
 | `KBL_GAME_WATCH_ENABLED` | `false` | 감지 CLI만 허용. FCM 호출 없음 |
 | `KBL_PUSH_DISPATCH_ENABLED` | `false` | 발송 CLI만 허용. KBL 공급자 조회 없음 |
-| `KBL_GAME_REMINDERS_ENABLED` | `false` | 감지·발송 양쪽에서 10분·5분 사전 알림을 별도로 허용 |
+| `KBL_GAME_REMINDERS_ENABLED` | `false` | 감지·발송 양쪽에서 60·30·15·10·5분 사전 알림을 별도로 허용 |
 | `KBL_GAME_MAX_OBSERVATION_GAP_SECONDS` | `300` | 1분 주기 예시에서 짧은 지연은 허용하되 장시간 중단의 소급 알림은 차단 |
 | `KBL_PUSH_EVENT_TTL_SECONDS` | `600` | 시작·종료 알림의 감지 후 유효 시간. 사전 알림은 예정 시각을 기준으로 별도 만료 |
 | `KBL_PUSH_BATCH_SIZE` | `50` | 한 FCM 호출의 최대 기기 수. SDK 상한 500 이하 |
 
-### 시작 10분·5분 전 알림
+### 시작 60·30·15·10·5분 전 알림
 
 공개 `/match/list`의 미시작 정규 경기에서 `gameDate`(YYYYMMDD)와
 `gameStart`(HHmm)가 실제 예정 날짜·시각으로 채워진 것을 확인했다.
@@ -95,8 +95,17 @@ FCM을 발송하지 않고 아래 자동 관측 상태도 갱신하지 않는다
 다시 하거나 미발송 예약을 취소하는 근거이지, 공식 취소 판정이 아니다.
 
 정상 `SCHEDULED` 관측에서 아직 도달하지 않은 발송 시각만 예약한다
-(임계 시각에 정확히 도달한 관측도 허용). 시작 10분 이벤트는
-`[시작−10분, 시작−5분)`, 5분 이벤트는 `[시작−5분, 시작)`에만 발송한다.
+(임계 시각에 정확히 도달한 관측도 허용). `T`는 예정 시작 시각이며,
+발송 구간의 시작은 포함하고 종료는 포함하지 않는다.
+
+| Android 선택값(분) | 데이터 이벤트 | 발송 구간 |
+| --- | --- | --- |
+| 60 | `GAME_REMINDER_60` | `[T−60분, T−30분)` |
+| 30 | `GAME_REMINDER_30` | `[T−30분, T−15분)` |
+| 15 | `GAME_REMINDER_15` | `[T−15분, T−10분)` |
+| 10 | `GAME_REMINDER_10` | `[T−10분, T−5분)` |
+| 5 | `GAME_REMINDER_5` | `[T−5분, T)` |
+
 감지가 처음 도달했을 때 이미 지나간 발송 시각의 이벤트는 소급 생성하지 않는다.
 이전에 예약한 이벤트에만 해당 발송 구간이 적용된다. Dispatcher는 실제 발송 전
 최신 자동 관측 시각(최대 관측 간격 설정 사용), 일정 버전·시각, 현재 경기 상태,
@@ -104,14 +113,16 @@ FCM을 발송하지 않고 아래 자동 관측 상태도 갱신하지 않는다
 같은 시각이 결측 뒤 복구되더라도, 이미 취소한 이전 예약을 되살리지는 않는다.
 
 예정 시각이 변경되면 같은 경기의 미발송 구버전 예약을 `SUPERSEDED` 처리하고
-아직 지나지 않은 새 시각에만 예약한다. 먼저 발송한 10분 건이나
-`SENDING` 건을 취소하거나 삭제하지 않는다. 실제 시작이 관측되면 남은 두
-예약을 취소한다. Android TTL은 각 예약 구간의 남은 시간이며, 1초 미만에는 발송하지 않는다.
+아직 지나지 않은 새 시각에만 예약한다. 이미 수락된 건이나 `SENDING` 건을
+취소하거나 삭제하지 않는다. 실제 시작·종료가 확인되면 남은 예약을 취소한다.
+Android TTL은 각 예약 구간의 남은 시간이며, 1초 미만에는 발송하지 않는다.
 
-사전 알림은 `GAME_REMINDER_10`, `GAME_REMINDER_5` 타입을 사용하며 기존
-데이터 키는 그대로다. 현재 기존 Android 빌드는 시작·종료 타입만 수신 처리한다.
-**두 신규 타입을 지원하는 앱이 확인될 때까지 이 플래그를 양쪽 CLI에서 끈다.**
-해당 플래그를 두 작업 모두에 별도로 전달해야 감지와 발송이 모두 활성화된다.
+기존 데이터 키는 그대로다. 서버는 Android의 `game_start_lead_minutes`를
+받지 않으므로 전체 알림을 켰고 응원 구단이 일치하는 기기에 발송한다.
+앱에서 이벤트별 분 단위를 선택값과 비교해 일치하는 알림만 표시해야 한다.
+기존 10·5분 수신 코드만 있는 앱은 60·30·15분 타입을 무시한다.
+다섯 유형을 운영에 활성화하기 전 `0021` 적용과 앱 수신 호환성을 확인한다.
+감지와 발송 양쪽 CLI에 플래그를 전달해야 사전 알림이 활성화된다.
 
 경기 저장과 이벤트 생성은 원자적이다. Dispatcher는 이벤트에 해당하는 기기
 UUID를 한 번 저장한 뒤, 발송마다 현재 FID·전역 알림·응원 구단을 재확인한다.
@@ -131,13 +142,103 @@ HTTP 상태 재시도, 리다이렉트, 401 후 POST 재호출을 차단한다. 
 전송 결과를 모르는 경우에는 재시도하지 않는다. 성공은 FCM 수락이며 Android
 수신 보장이 아니다. FID, 토큰, 공급자 오류 원문은 결과 테이블·앱 로그에 남기지 않는다.
 
-### 운영자가 나중에 등록할 NAS 작업
+### NAS 전용 스케줄러와 DSM 전환
 
-검증 및 별도 승인 후 [`0020` 적용 → 신규 Backend 전환](DATABASE_MIGRATIONS.md#nas-rollout-order-for-20261206_0020)을
-완료한 Backend에서
-아래 작업을 각각 1회 실행할 수 있다. NAS Task Scheduler 등록은 별도이며,
-약 1분 주기는 최초 검증용 제안이다. 429·실행시간·대기열을 보고 조정한다.
-발송 작업은 기존 Backend의 서비스 계정 마운트를 그대로 사용한다.
+`kbl-automation`은 API와 별도의 장기 실행 Compose 서비스다. 기본
+`compare` 모드에서는 DB와 공급자 일정만 읽으며 기기 조회·Outbox 기록·FCM
+호출은 하지 않는다. `active`에서는 일정 확인, Watch, Outbox를 서로 다른 루프로
+실행한다. `20261213_0021`이 적용돼 있지 않으면 기동을 거부한다. 신규 DB
+마이그레이션은 없다.
+
+| 서비스 설정 | 기본값 | 동작 |
+| --- | --- | --- |
+| `KBL_AUTOMATION_MODE` | `compare` | 명시적으로 `active`를 지정해야 관측·발송 |
+| `KBL_AUTOMATION_PREP_MINUTES` | 65 | 첫 경기 시작 전 준비 시점. 최솟값 65 |
+| `KBL_AUTOMATION_WATCH_SECONDS` | 60 | 준비·진행 중 Watch 목표 간격. 관측 신뢰도 설정에 따라 줄일 수 있음 |
+| `KBL_AUTOMATION_IDLE_REFRESH_SECONDS` | 21600 (6시간) | 일정이 멀거나 비어 있을 때 일정 확인 |
+| `KBL_AUTOMATION_NEAR_REFRESH_SECONDS` | 900 (15분) | 다음 경기 24시간 이내, 경기일 감지 중, 또는 부분 일정·실패 재확인. 매분 Watch와 별개 |
+| `KBL_AUTOMATION_RECHECK_SECONDS` | 60 | DB 일정 변경 확인의 안전 폴링 및 대기 상한 |
+| `KBL_AUTOMATION_OUTBOX_IDLE_RECHECK_SECONDS` | 300 | Outbox 신호를 못 받았을 때 DB를 다시 확인하는 상한 |
+| `KBL_AUTOMATION_HORIZON_DAYS` | 7 | 일정 확인 범위: 오늘~7일 뒤 |
+
+기본 무경기 기간에는 시동 직후와 약 6시간마다 `/season/list` 및 제한된
+`/match/list`를 한 번씩 호출한다. 전체 시즌 수집·순위·구단 갱신은 반복하지
+않는다. 일정 비어 있음(`NO_GAMES`), 미확인(`UNCOLLECTED`), 오래됨(`STALE`),
+누락(`PARTIAL`), 조회 실패(`FAILED`)를 구분한다. 전체 확인 결과는 프로세스
+메모리에 두고 재기동 시 다시 검증한다. DB의 일정과 Outbox는 그대로 남는다.
+목록 조회 사이에 갑자기 앞당겨진 경기는 공급자 갱신 및 재확인 시각보다
+앞서 알 수 없으므로 예약을 소급 생성하지 않는다. 기존 활성 팀 데이터는
+수동 동기화로 준비돼 있어야 한다.
+
+Watch는 KST 경기일별 가장 이른 시작의 65분 전부터 해당 날짜의 정규시즌
+경기를 모두 조회한다. 첫 경기가 끝나도 남은 경기의 시작·종료를 계속
+확인하며, 마지막 경기까지 Watch가 종료를 확인한 뒤에만 감지를 멈춘다.
+이미 종료된 첫 경기의 시각도 재기동 후 같은 날짜의 감지 구간을 복원하는 데
+쓴다. 자정이 지나도 열려 있는 경기일을 이어서 조회한다. 진행 중이거나
+예정 시각 이후까지 관측된 미종료 경기는 더 오래 지난 날짜도 재조회한다.
+경기가 다른 날짜로 이동하면 이전 예약만 재확인하고 새 경기일은 새 시각으로
+계획한다. 응답 누락·`UNKNOWN`·오류는 종료나 공식 취소로 간주하지 않는다.
+Outbox는 게임 상태와 무관하게 마지막 종료, 재시도, lease 회수까지 처리하고,
+새 이벤트가 커밋되면 즉시 깨운다. 오래된 관측을 발송 가능한 것으로 바꾸지
+않고, 미확정 FCM 결과는 자동 재전송하지 않는다.
+
+비교 모드는 실제 발송을 하지 않는다. 다만 `deploy.sh`로 배포할 때는 비교
+모드 사용 여부와 무관하게 DSM의 기존 두 작업을 먼저 비활성화하고 진행 중인
+실행을 종료해야 한다. [현재 NAS 배포 절차](DATABASE_MIGRATIONS.md#current-nas-deployment-procedure)의
+확인 옵션을 사용하며, 성공 후에도 DSM 작업은 다시 켜지 않는다. 아래 명령은
+배포·마이그레이션 검증이 끝난 뒤 비교 모드를 별도로 시작할 때의 예시다.
+아직 시작하지 않은 서비스는 앱 배포만으로 자동 시작되지 않는다.
+
+```sh
+cd /volume1/Server/Backend
+compose_kbl() {
+  kbl_mode=$1
+  shift
+  sudo env "KBL_AUTOMATION_MODE=$kbl_mode" docker compose -p tc-backend \
+    -f docker-compose.nas.yml --profile kbl-automation "$@"
+}
+compose_kbl compare up -d --no-deps --no-build --wait kbl-automation
+compose_kbl compare logs --tail 100 kbl-automation
+```
+
+1. 비교 로그에서 `next_game_kst`, `next_watch_at`, `schedule_state`,
+   `last_schedule_success`, `next_outbox_at`를 확인한다. 컨테이너 재기동 후
+   DB와 공급자 일정으로 다시 계산하고, 비교 모드가 Outbox를 쓰지 않는지 검증한다.
+2. 마지막 경기의 Outbox를 비우고 다음 경기 준비 시점보다 충분히 일찍,
+   DSM **제어판 → 작업 스케줄러**에서 root 작업 `KBL Game Watch`와
+   `KBL Push Dispatcher`를 **삭제하지 말고 비활성화**한다. 이미 실행 중인
+   두 `docker compose exec` 명령이 종료됐는지 확인한다. 구버전 CLI에는
+   전용 잠금 연동이 없으므로 이 순서를 생략하지 않는다.
+3. 같은 Compose 서비스의 모드를 바꿔 다시 생성한다.
+
+```sh
+compose_kbl active up -d --no-deps --no-build --force-recreate --wait kbl-automation
+compose_kbl active logs --tail 100 kbl-automation
+```
+
+4. 건강 상태, 60분 알림의 예약 시각, 경기 종료 후 Outbox 정리, 무경기 주기를
+   확인한다. 안정화 기간에는 DSM 작업을 비활성 상태로 보존한다.
+5. 배포 실패나 롤백 시에는 자동화를 중지 상태로 두고 DSM 작업도 비활성
+   상태로 유지한다. 필요하면 `compose_kbl active stop kbl-automation`으로
+   수동 중지하고 상태를 확인한다. DB revision, 사용할 이미지의 이벤트
+   호환성과 Outbox 상태를 확인하기 전에는 KBL 작업을 재개하지 않는다.
+
+`deploy.sh`는 이미 실행 중인 자동화를 중지한 뒤 마이그레이션과 검증을
+진행하며, 성공 시에만 같은 모드로 새 Backend 이미지에서 자동화를 재생성한다.
+마이그레이션 이후 롤백은 Backend·Worker 이미지만 복구하고 구버전 자동화를
+다시 시작하지 않는다. 아직 시작하지 않았거나 명시적으로 중지된 자동화는
+배포에서 켜지지 않는다. KBL 전용 컨테이너는 API 포트를
+열지 않으며 기존 FCM 키만 읽기 전용으로 받는다. DSM을 코드로 수정하지 않는다.
+Docker가 준비되면 기존 컨테이너의 `unless-stopped` 정책으로 재기동하며,
+수동으로 중지한 컨테이너는 운영자가 다시 시작해야 한다.
+
+### 기존 DSM 일회성 명령 (수동 진단 참고용)
+
+아래는 기존 일회성 명령의 참고용 예시다. 마이그레이션 또는 롤백 중에는
+실행하지 않는다. 별도 승인으로 호환되는 Backend에서 수동 진단할 때도
+활성 자동화와 겹치지 않도록 한다. 기존 DSM 예약 작업을 다시 등록하거나
+활성화하기 위한 절차가 아니다. 발송 작업은 기존 Backend의 서비스 계정
+마운트를 그대로 사용한다.
 
 ```sh
 cd /volume1/Server/Backend
