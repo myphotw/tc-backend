@@ -75,6 +75,10 @@ def is_regular(grade, game_code, category):
     return (grade, game_code, category) == (1, "01", "R")
 
 
+def is_non_regular_category(category):
+    return category in ("D1", "EA")
+
+
 def active_regular_season(seasons, today: date):
     matches = [
         season for season in seasons
@@ -114,7 +118,7 @@ def _flag(value):
 def classify_game(glkey, grade, game_code, category, selected_glkey):
     if is_regular(grade, game_code, category):
         return True, "REGULAR" if glkey == selected_glkey else "UNKNOWN"
-    if category in {"D1", "EA"}:
+    if is_non_regular_category(category):
         return False, "UNKNOWN"
     # No verified playoff/other-competition mapping. Never infer it from grade alone.
     return None, "UNKNOWN"

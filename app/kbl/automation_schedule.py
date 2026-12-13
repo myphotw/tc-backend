@@ -7,9 +7,9 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import case, func, or_, select
 
 from app.kbl.game_watch import map_observation_rows, observed_status, valid_team_pair
-from app.kbl.mapping import KblMappingError, is_regular, map_season
+from app.kbl.mapping import KblMappingError, is_non_regular_category, is_regular, map_season
 from app.kbl.models import KblGame, KblPushDelivery, KblPushEvent
-from app.kbl.reminders import REMINDER_MINUTES, scheduled_start_utc, valid_provider_game_date
+from app.kbl.reminders import REMINDER_MINUTES, scheduled_start_utc
 from app.kbl.services import KST
 
 
@@ -180,11 +180,18 @@ def fetch_schedule(client, now, horizon_days, known_games=(), *, before_request=
         before_request()
     raw = client.games(today, end)
     season_keys = {s["glkey"] for s in eligible}
-    partial = any(
-        row.get("glkey") not in all_season_keys
-        or (row.get("glkey") in season_keys and not valid_provider_game_date(row.get("gameDate")))
-        for row in raw
-    )
+    partial = False
+    eligible_row_count = 0
+    for row in raw:
+        glkey = row.get("glkey")
+        if not isinstance(glkey, str) or not glkey.strip():
+            partial = True
+        elif is_non_regular_category(row.get("seasonCategory")):
+            continue  # Watch excludes these rows even when the glkey matches.
+        elif glkey in season_keys:
+            eligible_row_count += 1
+        elif glkey not in all_season_keys:
+            partial = True
     games = tuple(
         row for season in eligible for row in map_observation_rows(
             raw, season["glkey"], today, end,
@@ -193,6 +200,8 @@ def fetch_schedule(client, now, horizon_days, known_games=(), *, before_request=
     keys = {(g["glkey"], g["gmkey"]) for g in games}
     if len(keys) != len(games):
         raise KblMappingError("duplicate schedule game")
+    # Watch's mapper omits rows with an invalid date or no confirmed regular-season classification.
+    partial |= eligible_row_count != len(games)
     partial |= any(
         not valid_team_pair(g["home_team_code"], g["away_team_code"])
         or observed_status(g["is_started"], g["is_ended"]) == "UNKNOWN"

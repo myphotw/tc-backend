@@ -10,7 +10,7 @@ import pytest
 from app.common.config import settings
 from app.kbl import automation_runtime
 from app.kbl.automation_runtime import Automation, healthy
-from app.kbl.automation_schedule import GameHint, fetch_schedule, plan_watch
+from app.kbl.automation_schedule import GameHint, fetch_schedule, overlay_schedule, plan_watch
 from app.kbl.clients import KblProviderError
 from app.kbl.reminders import reminder_windows
 from app.kbl.services import KST
@@ -108,6 +108,88 @@ def test_schedule_distinguishes_empty_missing_and_stale_without_full_sync():
     client.games.side_effect = KblProviderError("PROVIDER_TIMEOUT")
     with pytest.raises(KblProviderError):
         fetch_schedule(client, NOW, 7)
+
+
+@pytest.mark.parametrize("category", ["D1", "EA"])
+def test_schedule_ignores_unlisted_non_regular_games_and_excludes_them_from_watch(category):
+    client = Mock()
+    client.seasons.return_value = [season()]
+    regular = game(gameDate="20261206", gameStart="1800")
+    non_regular = game("UNLISTED", "G2", gameDate="20261206", gameStart="1800", seasonCategory=category)
+    client.games.return_value = [regular, non_regular]
+
+    snapshot = fetch_schedule(client, NOW, 7)
+
+    assert snapshot.freshness(NOW, timedelta(hours=6)) == "FRESH"
+    assert [row["gmkey"] for row in snapshot.games] == ["G1"]
+    plan = plan_watch(overlay_schedule([], snapshot), NOW, PREP)
+    assert [row.key for row in plan.active] == [("REG-1", "G1")]
+    assert plan.scopes == (("REG-1", TODAY),)
+
+    client.games.return_value = [non_regular]
+    assert fetch_schedule(client, NOW, 7).freshness(NOW, timedelta(hours=6)) == "NO_GAMES"
+
+
+@pytest.mark.parametrize("category", ["D1", "EA"])
+def test_schedule_reports_no_games_for_non_regular_game_with_selected_glkey(category):
+    client = Mock()
+    client.seasons.return_value = [season()]
+    client.games.return_value = [game(gameDate="20261206", seasonCategory=category)]
+
+    snapshot = fetch_schedule(client, NOW, 7)
+
+    assert snapshot.freshness(NOW, timedelta(hours=6)) == "NO_GAMES"
+    assert snapshot.games == ()
+
+
+def test_schedule_stays_fresh_for_regular_and_non_regular_games_with_same_glkey():
+    client = Mock()
+    client.seasons.return_value = [season()]
+    client.games.return_value = [
+        game(gameDate="20261206"),
+        game(gmkey="G2", gameDate="20261206", seasonCategory="D1"),
+        game(gmkey="G3", gameDate="20261206", seasonCategory="EA"),
+    ]
+
+    snapshot = fetch_schedule(client, NOW, 7)
+
+    assert snapshot.freshness(NOW, timedelta(hours=6)) == "FRESH"
+    assert [(row["glkey"], row["gmkey"]) for row in snapshot.games] == [("REG-1", "G1")]
+
+
+@pytest.mark.parametrize("glkey,category", [
+    ("UNLISTED", "R"), ("UNLISTED", "UNKNOWN"), ("UNLISTED", None),
+    ("REG-1", "UNKNOWN"), ("REG-1", None), (None, "D1"),
+])
+def test_schedule_stays_partial_for_unconfirmed_season_classification(glkey, category):
+    client = Mock()
+    client.seasons.return_value = [season()]
+    row = game(glkey, gameDate="20261206", seasonCategory=category)
+    if glkey is None:
+        del row["glkey"]
+    if category is None:
+        del row["seasonCategory"]
+    client.games.return_value = [row]
+
+    snapshot = fetch_schedule(client, NOW, 7)
+
+    assert snapshot.freshness(NOW, timedelta(hours=6)) == "PARTIAL"
+    assert snapshot.games == ()
+
+
+def test_schedule_stays_partial_when_regular_db_game_is_missing_among_non_regular_games():
+    client = Mock()
+    client.seasons.return_value = [season()]
+    client.games.return_value = [
+        game(gameDate="20261206"),
+        game("UNLISTED-D1", "G2", gameDate="20261206", seasonCategory="D1"),
+        game("UNLISTED-EA", "G2", gameDate="20261206", seasonCategory="EA"),
+    ]
+
+    snapshot = fetch_schedule(client, NOW, 7, [hint(), hint(key="G2")])
+
+    assert snapshot.freshness(NOW, timedelta(hours=6)) == "PARTIAL"
+    assert [(row["glkey"], row["gmkey"]) for row in snapshot.games] == [("REG-1", "G1")]
 
 
 def test_comparison_can_read_provider_but_never_opens_writer_or_dispatches():
