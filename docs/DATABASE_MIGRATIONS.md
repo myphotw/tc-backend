@@ -60,15 +60,16 @@ base
   -> 20261205_0018 (KBL standings recent results JSONB)
   -> 20261206_0019 (KBL device installations)
   -> 20261206_0020 (KBL push observation and outbox)
-  -> 20261213_0021 (KBL 60-, 30-, and 15-minute reminder types, head)
+  -> 20261213_0021 (KBL 60-, 30-, and 15-minute reminder types)
+  -> 20261214_0022 (BookManager catalog, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
 drop, or alter application schema. The guarded CLI classifies a database before
 it permits any baseline or upgrade operation:
 
-- `EMPTY`: the `public` schema contains no tables. This is not a legacy
-  baseline candidate and requires the future `bootstrap-empty` path.
+- `EMPTY`: the `public` schema contains no tables. Use `bootstrap-empty`,
+  which also checks for existing relations in every user schema.
 - `LEGACY_UNVERSIONED`: TC-Backend application tables exist,
   `public.alembic_version` does not exist, and the complete baseline
   fingerprint matches.
@@ -98,7 +99,7 @@ are defined in `migrations/baseline.py`.
 The supported entry point is:
 
 ```text
-python scripts/db_migrate.py <command>
+python -m scripts.db_migrate <command>
 ```
 
 Commands:
@@ -112,12 +113,14 @@ Commands:
 - `upgrade [revision]`: upgrade, defaulting to `head`.
 - `stamp-baseline`: reacquire the migration lock, rerun the full state and
   fingerprint check, and stamp only `20260831_0001`.
+- `bootstrap-empty --confirm-database NAME`: initialize a dedicated, empty
+  PostgreSQL database and upgrade it to the local script head.
 - `verify`: verify the single head, baseline root, ownership boundary, and
-  applied database head.
+  applied database head and baseline fingerprint.
 
-`upgrade` and `stamp-baseline` are mutating operations. They acquire the
-TC-Backend PostgreSQL session advisory lock before invoking Alembic. Generic
-`stamp <revision>` is deliberately not supported; arbitrary stamping can hide
+`upgrade`, `stamp-baseline`, and `bootstrap-empty` are mutating operations. They
+acquire the TC-Backend PostgreSQL session advisory lock before invoking Alembic.
+Generic `stamp <revision>` is deliberately not supported; arbitrary stamping can hide
 missing migrations or falsely adopt an unknown production schema.
 
 `stamp-baseline` never trusts a previously printed preflight result. It repeats
@@ -142,6 +145,8 @@ and URL-shaped credentials.
 - Per-revision commits and future AUTOCOMMIT blocks do not release the lock.
 - The runner calls `pg_advisory_unlock` in `finally`.
 - Closing the connection provides a final PostgreSQL cleanup guarantee.
+- Use a direct PostgreSQL connection or a proxy that preserves session
+  affinity for the entire command. Do not use transaction or statement pooling.
 
 Migration execution must never be added to Compose service startup,
 `initialize_database()`, API startup, or worker startup.
@@ -167,34 +172,67 @@ No backfill runner is included in phase 1.
 
 ## PostgreSQL concurrent indexes
 
-`CREATE INDEX CONCURRENTLY` must be isolated in its own future revision and run
+`CREATE INDEX CONCURRENTLY` must be isolated in its own revision and run
 outside a transaction using Alembic's AUTOCOMMIT support. Do not mix it with
 other DDL or data updates. A failed run must inspect and recover any invalid
 index before retrying.
 
-No concurrent-index revision is included in phase 1.
+The current graph uses this pattern in `20260901_0003`.
 
 ## Fresh empty database policy
 
-Startup can create the baseline bootstrap projection for an empty database,
-but it does not version the database or create migration-owned children. A
-future empty-database command is therefore required with this invariant:
+Use a new dedicated database **before** starting the API or workers. Configure
+the target through the existing application settings; independently verify the
+host and database name before running. This command does not create the
+database itself or change settings. Run from the project root:
 
 ```text
-confirm completely empty database
-  -> acquire session advisory lock
-  -> create bootstrap projection
-  -> verify baseline schema
-  -> stamp baseline
-  -> upgrade Alembic head
+python -m scripts.db_migrate status
+python -m scripts.db_migrate bootstrap-empty --confirm-database NAME
+python -m scripts.db_migrate verify
 ```
 
-That command must fail closed if any application Table already exists. It must
-never be called by startup code. Baseline stamping and empty-database bootstrap
-are intentionally separate: a legacy database must preserve existing data and
-prove its known schema, while an empty database must construct and verify the
-entire current schema. This phase classifies `EMPTY` but does not implement or
-authorize `bootstrap-empty`.
+Replace `NAME` with the exact configured database name. The command refuses a
+different name, system databases, and targets that are not writable PostgreSQL
+with `search_path=public`. `LEGACY_UNVERSIONED`, `VERSIONED`, and
+`INVALID_AMBIGUOUS` are rejected. An `EMPTY` result from `status` is not by itself
+authorization: after taking the lock, bootstrap checks for existing tables,
+foreign/partitioned tables, views, materialized views, or sequences in any
+non-system schema, even if they are unrelated to TC-Backend.
+
+The command uses one PostgreSQL session from lock acquisition through final
+verification. It creates only the existing bootstrap ownership projection,
+checks the resulting public tables and baseline fingerprint, then stamps
+`20260831_0001`. Those steps are one transaction: if fingerprint or stamp
+verification fails, the DDL and stamp roll back together. The normal guarded
+upgrade then creates migration-owned objects through head on the same session,
+using the standard per-revision transactions. The command reports success only
+after checking the resulting revision and baseline fingerprint. The fingerprint
+is not a complete audit of every post-baseline object.
+
+The advisory lock serializes supported migration commands, not arbitrary SQL or
+application startup. Keep API, workers, and any other database writers off
+this target until verification succeeds. Concurrent guarded commands fail
+immediately on lock contention. If an upgrade fails after the baseline was
+committed, successful earlier revisions remain applied. Check `status`, diagnose
+the failed revision, then use the normal `upgrade head` and `verify` when safe.
+Do not re-run `bootstrap-empty` against a partially migrated database. Startup
+still does not run Alembic or call this command.
+
+### Bootstrap tests
+
+The unit tests do not connect to PostgreSQL. The integration tests are opt-in
+and use the [guarded PostgreSQL 16 suite](DATABASE_MIGRATION_TESTING.md); never
+use the application development DB, NAS, or production for this suite. Tests
+that require an actually empty database create/drop a uniquely named sibling
+from `template0` and need `CREATEDB` on the disposable test server. Without
+that privilege only those cases are skipped; refusal tests still use the
+normal guarded database.
+
+```text
+python -m pytest tests/test_db_migration_framework.py tests/test_db_migration_baseline_safety.py -v
+python -m pytest -o "addopts=" -m postgresql_integration tests/integration/postgresql/test_bootstrap_empty.py -v
+```
 
 ## Baseline operator procedure
 
@@ -432,7 +470,6 @@ No change to the upload, Vision, or Plate Solve service is required for these KB
   `baseline_fingerprint=MATCH`; production is stamped at `20260831_0001`, not
   the capture-date expand revision.
 - No backfill runner exists.
-- No `bootstrap-empty` command exists.
 - The opt-in PostgreSQL 16 integration suite is documented in
   `docs/DATABASE_MIGRATION_TESTING.md`, but it has not been executed by this
   change.

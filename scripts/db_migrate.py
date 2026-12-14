@@ -275,7 +275,7 @@ def require_baseline_ready(assessment: DatabaseAssessment) -> None:
     if assessment.state is DatabaseState.LEGACY_UNVERSIONED:
         return
     if assessment.state is DatabaseState.EMPTY:
-        detail = "database is empty; use the future bootstrap-empty path"
+        detail = "database is empty; use bootstrap-empty"
     elif assessment.state is DatabaseState.VERSIONED:
         detail = "database is already versioned and is not a baseline candidate"
     else:
@@ -295,7 +295,7 @@ def require_versioned_upgrade(assessment: DatabaseAssessment) -> None:
     if assessment.state is DatabaseState.LEGACY_UNVERSIONED:
         detail = "run preflight-baseline and stamp-baseline before upgrade"
     elif assessment.state is DatabaseState.EMPTY:
-        detail = "use the future bootstrap-empty path before upgrade"
+        detail = "use bootstrap-empty before upgrade"
     else:
         detail = "database state is invalid/ambiguous"
     if assessment.state_errors:
@@ -421,23 +421,25 @@ def run_upgrade(revision: str) -> None:
     try:
         with engine.connect() as connection:
             _attach_connection(config, connection)
-
-            def guarded_upgrade() -> None:
-                assessment = assess_database(config, connection)
-                require_versioned_upgrade(assessment)
-                # Inspector/catalog reads use SQLAlchemy autobegin. End that
-                # read transaction before Alembic opens revision transactions;
-                # the PostgreSQL session-level advisory lock remains held.
-                _rollback_open_transaction(connection)
-                command.upgrade(config, revision)
-
             run_locked_operation(
                 connection,
-                guarded_upgrade,
+                lambda: _upgrade_on_locked_connection(config, connection, revision),
             )
     finally:
         engine.dispose()
     print(f"upgrade_complete={revision}")
+
+
+def _upgrade_on_locked_connection(
+    config: Config,
+    connection: Connection,
+    revision: str,
+) -> None:
+    require_versioned_upgrade(assess_database(config, connection))
+    # End the catalog-read transaction before Alembic starts its own revision
+    # transactions. The session-level lock remains on this connection.
+    _rollback_open_transaction(connection)
+    command.upgrade(config, revision)
 
 
 def run_preflight_baseline() -> None:
@@ -462,19 +464,141 @@ def run_stamp_baseline() -> None:
     try:
         with engine.connect() as connection:
             _attach_connection(config, connection)
-
-            def guarded_stamp() -> None:
-                # Re-run the complete read-only assessment while holding the
-                # migration lock.  A prior preflight result is never trusted.
-                assessment = assess_database(config, connection)
-                require_baseline_ready(assessment)
-                _rollback_open_transaction(connection)
-                command.stamp(config, BASELINE_REVISION)
-
-            run_locked_operation(connection, guarded_stamp)
+            run_locked_operation(
+                connection,
+                lambda: _stamp_baseline_on_locked_connection(config, connection),
+            )
     finally:
         engine.dispose()
     print(f"stamp_complete={BASELINE_REVISION}")
+
+
+def _stamp_baseline_on_locked_connection(
+    config: Config,
+    connection: Connection,
+    *,
+    bootstrap_projection: MetaData | None = None,
+) -> None:
+    # Always re-read the fingerprint, including for freshly created DDL.
+    assessment = assess_database(config, connection)
+    require_baseline_ready(assessment)
+    if bootstrap_projection is None:
+        _rollback_open_transaction(connection)
+    else:
+        projected_tables = {table.name for table in bootstrap_projection.tables.values()}
+        if set(assessment.public_tables) != projected_tables:
+            raise MigrationVerificationError(
+                "Bootstrap refused: public tables differ from the bootstrap projection"
+            )
+        # Keep bootstrap DDL and stamp in the caller's transaction. Alembic
+        # detects that external transaction on the attached connection.
+    command.stamp(config, BASELINE_REVISION)
+
+
+def _verify_bootstrap_target(connection: Connection, database_name: str) -> None:
+    if connection.dialect.name != "postgresql":
+        raise MigrationVerificationError("Bootstrap refused: PostgreSQL is required")
+    actual_database, public_only, read_only = connection.execute(text("""
+        SELECT current_database(),
+               current_schemas(false) = ARRAY['public']::name[],
+               pg_is_in_recovery() OR current_setting('transaction_read_only') = 'on'
+    """)).one()
+    if actual_database != database_name:
+        raise MigrationVerificationError(
+            "Bootstrap refused: connected database does not match --confirm-database"
+        )
+    if not public_only or read_only:
+        raise MigrationVerificationError(
+            "Bootstrap refused: a writable PostgreSQL target with search_path=public is required"
+        )
+
+
+def _require_empty_bootstrap(config: Config, connection: Connection) -> None:
+    assessment = assess_database(config, connection)
+    if assessment.state is not DatabaseState.EMPTY:
+        raise MigrationVerificationError(
+            f"Bootstrap refused: database state is {assessment.state.value}; expected EMPTY"
+        )
+    # DatabaseState is deliberately public-only for legacy adoption. Fresh
+    # bootstrap is stricter: also refuse persistent user relations elsewhere.
+    existing = connection.execute(text("""
+        SELECT n.nspname, c.relname
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname <> 'information_schema'
+          AND n.nspname !~ '^pg_'
+          AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S')
+        ORDER BY n.nspname, c.relname
+        LIMIT 1
+    """)).first()
+    if existing is not None:
+        raise MigrationVerificationError(
+            f"Bootstrap refused: existing relation {existing[0]}.{existing[1]}"
+        )
+
+
+def run_bootstrap_empty(database_name: str) -> None:
+    """Create the legacy projection, stamp it, and migrate a fresh DB to head."""
+    from app.common.model_registry import Base
+    from app.common.schema_sync import bootstrap_metadata_projection
+
+    if not database_name or database_name in {"postgres", "template0", "template1"}:
+        raise MigrationVerificationError(
+            "Bootstrap refused: confirm the name of a dedicated, non-system database"
+        )
+    config = build_alembic_config()
+    verify_revision_graph(config)
+    head = script_head(config)
+    projection = bootstrap_metadata_projection(Base.metadata)
+    _verify_ownership_projection(Base.metadata, projection)
+
+    engine = create_migration_engine()
+    try:
+        if engine.dialect.name != "postgresql" or engine.url.database != database_name:
+            raise MigrationVerificationError(
+                "Bootstrap refused: configured PostgreSQL database does not match --confirm-database"
+            )
+        with engine.connect() as connection:
+            _verify_bootstrap_target(connection, database_name)
+            _rollback_open_transaction(connection)
+            _attach_connection(config, connection)
+            with session_advisory_lock(connection):
+                # Transactional DDL and baseline stamp roll back together.
+                with connection.begin():
+                    _require_empty_bootstrap(config, connection)
+                    # Do not silently adopt a table that appears after preflight.
+                    projection.create_all(bind=connection, checkfirst=False)
+                    _stamp_baseline_on_locked_connection(
+                        config,
+                        connection,
+                        bootstrap_projection=projection,
+                    )
+                    verify_database_revision(connection, BASELINE_REVISION)
+                # Use the same VERSIONED gate and per-revision transactions as
+                # ordinary upgrade, without reconnecting or releasing the lock.
+                _upgrade_on_locked_connection(config, connection, head)
+                checks = _verify_versioned_head(config, connection, head)
+    finally:
+        engine.dispose()
+
+    print(f"bootstrap_complete={database_name}")
+    for result in checks:
+        print(f"ok {result}")
+
+
+def _verify_versioned_head(
+    config: Config,
+    connection: Connection,
+    expected_head: str,
+) -> list[str]:
+    assessment = assess_database(config, connection)
+    if assessment.state is not DatabaseState.VERSIONED:
+        diagnostics = (*assessment.state_errors, *assessment.fingerprint_mismatches)
+        detail = "; " + "; ".join(diagnostics) if diagnostics else ""
+        raise MigrationVerificationError(
+            f"Database state is {assessment.state.value}; expected VERSIONED{detail}"
+        )
+    return [*verify_database_revision(connection, expected_head), "baseline_fingerprint=MATCH"]
 
 
 def run_verify() -> None:
@@ -486,13 +610,7 @@ def run_verify() -> None:
     engine = create_migration_engine()
     try:
         with engine.connect() as connection:
-            assessment = assess_database(config, connection)
-            if assessment.state is not DatabaseState.VERSIONED:
-                raise MigrationVerificationError(
-                    f"Database state is {assessment.state.value}; expected VERSIONED"
-                )
-            checks.extend(verify_database_revision(connection, expected_head))
-            checks.append("baseline_fingerprint=MATCH")
+            checks.extend(_verify_versioned_head(config, connection, expected_head))
     finally:
         engine.dispose()
 
@@ -546,6 +664,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     upgrade_parser = subparsers.add_parser("upgrade", help="Upgrade under advisory lock")
     upgrade_parser.add_argument("revision", nargs="?", default="head")
+    bootstrap_parser = subparsers.add_parser(
+        "bootstrap-empty",
+        help="Initialize a dedicated empty PostgreSQL database",
+    )
+    bootstrap_parser.add_argument(
+        "--confirm-database",
+        required=True,
+        metavar="NAME",
+        help="Exact configured database name; the command refuses a different target",
+    )
 
     subparsers.add_parser(
         "preflight-baseline",
@@ -571,6 +699,8 @@ def dispatch(args: argparse.Namespace) -> None:
         command.history(build_alembic_config(), verbose=args.verbose)
     elif args.command_name == "upgrade":
         run_upgrade(args.revision)
+    elif args.command_name == "bootstrap-empty":
+        run_bootstrap_empty(args.confirm_database)
     elif args.command_name == "preflight-baseline":
         run_preflight_baseline()
     elif args.command_name == "stamp-baseline":

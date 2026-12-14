@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -193,3 +194,26 @@ def isolated_public_schema(postgresql_engine: Engine):
 def migration_engine_factory(postgresql_test_url: URL):
     """Create short-lived engines matching scripts.db_migrate's NullPool use."""
     return lambda: _new_engine(postgresql_test_url)
+
+
+@pytest.fixture
+def empty_bootstrap_database(postgresql_engine: Engine):
+    """Provision an unmarked sibling only on the guarded disposable server."""
+    # The regular database's authorization table must itself block bootstrap.
+    name = f"tc_bootstrap_test_{uuid4().hex}"
+    url = postgresql_engine.url.set(database=name)
+    identifier = postgresql_engine.dialect.identifier_preparer.quote_identifier(name)
+    with postgresql_engine.connect().execution_options(
+        isolation_level="AUTOCOMMIT",
+    ) as admin:
+        can_create = admin.execute(text("""
+            SELECT rolcreatedb OR rolsuper FROM pg_catalog.pg_roles
+            WHERE rolname = current_user
+        """)).scalar_one()
+        if not can_create:
+            pytest.skip("a disposable server role with CREATEDB is required")
+        admin.execute(text(f"CREATE DATABASE {identifier} TEMPLATE template0"))
+        try:
+            yield name, lambda: _new_engine(url)
+        finally:
+            admin.execute(text(f"DROP DATABASE {identifier}"))

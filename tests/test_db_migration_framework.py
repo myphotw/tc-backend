@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
 
 from sqlalchemy import Column, Index, Integer, MetaData, String, Table
 
@@ -11,13 +12,18 @@ from app.common.schema_sync import (
     is_migration_managed,
     migration_managed_schema_info,
 )
+from migrations.baseline import DatabaseAssessment, DatabaseState
 from migrations.ownership import include_migration_managed_object
 from scripts.db_migrate import (
     BASELINE_REVISION,
     MigrationLockUnavailable,
     MigrationVerificationError,
+    _require_empty_bootstrap,
+    _stamp_baseline_on_locked_connection,
     _verify_ownership_projection,
     build_alembic_config,
+    build_parser,
+    dispatch,
     mask_secrets,
     require_single_head,
     run_locked_operation,
@@ -82,12 +88,12 @@ class DatabaseMigrationFrameworkTests(unittest.TestCase):
             self.assertEqual(len(function.body), 1)
             self.assertIsInstance(function.body[0], ast.Pass)
 
-    def test_revision_graph_has_single_kbl_push_outbox_head(self) -> None:
+    def test_revision_graph_has_single_bookmanager_head(self) -> None:
         checks = verify_revision_graph(build_alembic_config())
 
-        self.assertIn("single_head=20261213_0021", checks)
+        self.assertIn("single_head=20261214_0022", checks)
         self.assertIn(f"baseline={BASELINE_REVISION}", checks)
-        self.assertIn("revision_count=21", checks)
+        self.assertIn("revision_count=22", checks)
 
     def test_alembic_config_contains_no_database_url(self) -> None:
         content = (PROJECT_ROOT / "alembic.ini").read_text(encoding="utf-8")
@@ -129,6 +135,60 @@ class DatabaseMigrationFrameworkTests(unittest.TestCase):
         self.assertFalse(operation_called)
         self.assertEqual(len(connection.statements), 1)
         self.assertIn("pg_try_advisory_lock", connection.statements[0][0])
+
+    def test_bootstrap_cli_dispatches_exact_confirmed_database(self) -> None:
+        args = build_parser().parse_args(
+            ["bootstrap-empty", "--confirm-database", "tc_backend_test"]
+        )
+        with patch("scripts.db_migrate.run_bootstrap_empty") as bootstrap:
+            dispatch(args)
+
+        bootstrap.assert_called_once_with("tc_backend_test")
+
+    def test_bootstrap_requires_database_confirmation(self) -> None:
+        with self.assertRaises(SystemExit) as caught:
+            build_parser().parse_args(["bootstrap-empty"])
+
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_bootstrap_refuses_every_nonempty_database_state(self) -> None:
+        config = build_alembic_config()
+        for state in DatabaseState:
+            if state is DatabaseState.EMPTY:
+                continue
+            with self.subTest(state=state), patch(
+                "scripts.db_migrate.assess_database",
+                return_value=DatabaseAssessment(state, ()),
+            ):
+                connection = Mock()
+                with self.assertRaisesRegex(MigrationVerificationError, state.value):
+                    _require_empty_bootstrap(config, connection)
+                connection.execute.assert_not_called()
+
+    def test_bootstrap_does_not_stamp_unverified_projection(self) -> None:
+        projection = MetaData()
+        Table("expected_table", projection, Column("id", Integer, primary_key=True))
+        cases = (
+            DatabaseAssessment(
+                DatabaseState.INVALID_AMBIGUOUS,
+                ("expected_table",),
+                fingerprint_mismatches=("forced fingerprint mismatch",),
+            ),
+            DatabaseAssessment(
+                DatabaseState.LEGACY_UNVERSIONED, ("expected_table", "extra_table")
+            ),
+        )
+        for assessment in cases:
+            with (
+                self.subTest(assessment=assessment),
+                patch("scripts.db_migrate.assess_database", return_value=assessment),
+                patch("scripts.db_migrate.command.stamp") as stamp,
+            ):
+                with self.assertRaises(MigrationVerificationError):
+                    _stamp_baseline_on_locked_connection(
+                        build_alembic_config(), Mock(), bootstrap_projection=projection,
+                    )
+                stamp.assert_not_called()
 
     def test_error_masking_removes_plain_encoded_and_url_passwords(self) -> None:
         password = "secret value@123"

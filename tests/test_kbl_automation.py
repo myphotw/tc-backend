@@ -22,6 +22,21 @@ TODAY = NOW.astimezone(KST).date()
 PREP = timedelta(minutes=65)
 
 
+@pytest.mark.parametrize("revision", ["20261213_0021", "20261214_0022"])
+def test_schema_guard_accepts_compatible_revisions(revision):
+    connection = Mock()
+    connection.execute.return_value.scalars.return_value.all.return_value = [revision]
+    automation_runtime.require_schema(connection)
+
+
+@pytest.mark.parametrize("revisions", [[], ["20261206_0020"], ["20261213_0021", "20261214_0022"]])
+def test_schema_guard_refuses_unknown_or_multiple_revisions(revisions):
+    connection = Mock()
+    connection.execute.return_value.scalars.return_value.all.return_value = revisions
+    with pytest.raises(automation_runtime.IncompatibleSchema):
+        automation_runtime.require_schema(connection)
+
+
 def hint(start=NOW + PREP, *, day=TODAY, raw="SCHEDULED", observed=None, live=False, key="G1"):
     return GameHint("REG-1", key, day, start, raw, observed, live, start if observed else None)
 

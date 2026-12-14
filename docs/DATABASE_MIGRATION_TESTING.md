@@ -15,9 +15,11 @@ DROP SCHEMA IF EXISTS public CASCADE
 CREATE SCHEMA public AUTHORIZATION CURRENT_USER
 ```
 
-before and after the test. The suite does not create or drop the database
-itself. The operator must provide a dedicated disposable PostgreSQL 16 database
-that can be recreated without recovery.
+before and after the test. The operator must provide a dedicated disposable
+PostgreSQL 16 database that can be recreated without recovery. The suite never
+drops that guarded database. `bootstrap-empty` tests that need a truly empty
+database create and drop only a uniquely named sibling from `template0` after
+the normal guard is verified. If the role lacks `CREATEDB`, those cases skip.
 
 ## Fail-closed safety guard
 

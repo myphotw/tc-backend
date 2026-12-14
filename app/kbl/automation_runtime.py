@@ -23,6 +23,8 @@ from app.kbl.sync_lock import KBL_AUTOMATION_LOCK, KBL_COMPARISON_LOCK, try_kbl_
 
 
 REQUIRED_REVISION = "20261213_0021"
+# The BookManager revision only adds isolated catalog tables.
+COMPATIBLE_REVISIONS = frozenset({REQUIRED_REVISION, "20261214_0022"})
 HEARTBEAT_PATH = Path("/tmp/kbl-automation-health.json")
 HEARTBEAT_MAX_AGE = 240
 OWNER_CHECK_SECONDS = 5
@@ -57,7 +59,7 @@ def report_error(loop, exc):
 
 def require_schema(connection):
     revisions = connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars().all()
-    if revisions != [REQUIRED_REVISION]:
+    if len(revisions) != 1 or revisions[0] not in COMPATIBLE_REVISIONS:
         raise IncompatibleSchema()
 
 
