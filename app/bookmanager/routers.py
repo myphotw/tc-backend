@@ -2,19 +2,33 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
+from app.bookmanager.catalog_schemas import CatalogSearchQuery, CatalogSearchResponse
+from app.bookmanager.catalog_service import BookCatalogService
+from app.bookmanager.catalog_settings_router import router as catalog_settings_router
+from app.bookmanager.reading_service import BookReadingService
 from app.bookmanager.schemas import (
-    BookCreate, BookOwnershipUpdate, BookResponse, BookUpdate, Ownership,
-    ProfileResponse, ProfileWrite, ResourceId, SeriesCreate, SeriesResponse,
+    BookCreate, BookDeletionEligibility, BookIsbnCheckResponse, BookOwnershipUpdate,
+    BookResponse, BookUpdate, FamilyReadingStatisticsResponse,
+    FamilyTagReadingStatisticsResponse, Ownership, ProfileResponse, ProfileWrite,
+    ReadingRecordResponse, ReadingRecordUpdate, ReadingStatisticsResponse,
+    ResourceId, SeriesCreate, SeriesResponse, TagReadingStatisticsResponse, UtcTimestamp,
 )
 from app.bookmanager.service import BookManagerService
 from app.common.database import get_db
 
 
 router = APIRouter(prefix="/api/bookmanager", tags=["BookManager"])
+router.include_router(catalog_settings_router)
 Db = Annotated[Session, Depends(get_db)]
+StatsYear = Annotated[int | None, Query(ge=1, le=9998)]
+
+
+@router.get("/catalog/search", response_model=CatalogSearchResponse)
+def search_catalog(query: Annotated[CatalogSearchQuery, Query()]) -> CatalogSearchResponse:
+    return BookCatalogService().search(query)
 
 
 @router.get("/profiles", response_model=list[ProfileResponse])
@@ -65,6 +79,13 @@ def create_book(payload: BookCreate, db: Db) -> BookResponse:
     return BookManagerService(db).create_book(payload)
 
 
+@router.get("/books/isbn-check", response_model=BookIsbnCheckResponse)
+def check_isbn(
+    db: Db, isbn: Annotated[str, Query(max_length=32)], exclude_book_id: ResourceId | None = None,
+) -> BookIsbnCheckResponse:
+    return BookManagerService(db).check_isbn(isbn, exclude_book_id=exclude_book_id)
+
+
 @router.get("/books/{book_id}", response_model=BookResponse)
 def get_book(book_id: ResourceId, db: Db) -> BookResponse:
     return BookManagerService(db).get_book(book_id)
@@ -83,6 +104,71 @@ def set_book_ownership(
 
 
 @router.delete("/books/{book_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_book(book_id: ResourceId, db: Db) -> Response:
-    BookManagerService(db).delete_book(book_id)
+def remove_book(book_id: ResourceId, db: Db) -> Response:
+    BookManagerService(db).remove_book(book_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/books/{book_id}/deletion-eligibility", response_model=BookDeletionEligibility)
+def deletion_eligibility(book_id: ResourceId, db: Db) -> BookDeletionEligibility:
+    return BookManagerService(db).deletion_eligibility(book_id)
+
+
+@router.delete("/books/{book_id}/permanent", status_code=status.HTTP_204_NO_CONTENT)
+def permanent_delete_book(
+    book_id: ResourceId, db: Db, confirm_book_id: ResourceId, expected_unowned_at: UtcTimestamp,
+) -> Response:
+    BookManagerService(db).delete_book_permanently(
+        book_id, confirm_book_id=confirm_book_id, expected_unowned_at=expected_unowned_at,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/profiles/{profile_id}/reading-records", response_model=list[ReadingRecordResponse])
+def list_reading_records(profile_id: ResourceId, db: Db) -> list[ReadingRecordResponse]:
+    return BookReadingService(db).list_records(profile_id)
+
+
+@router.get("/profiles/{profile_id}/reading-records/{book_id}", response_model=ReadingRecordResponse)
+def get_reading_record(profile_id: ResourceId, book_id: ResourceId, db: Db) -> ReadingRecordResponse:
+    return BookReadingService(db).get_record(profile_id, book_id)
+
+
+@router.patch("/profiles/{profile_id}/reading-records/{book_id}", response_model=ReadingRecordResponse)
+def update_reading_record(
+    profile_id: ResourceId, book_id: ResourceId, payload: ReadingRecordUpdate, db: Db,
+) -> ReadingRecordResponse:
+    return BookReadingService(db).update_record(profile_id, book_id, payload)
+
+
+@router.delete(
+    "/profiles/{profile_id}/reading-records/{book_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_reading_record(profile_id: ResourceId, book_id: ResourceId, db: Db) -> Response:
+    BookReadingService(db).delete_record(profile_id, book_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/profiles/{profile_id}/statistics", response_model=ReadingStatisticsResponse)
+def reading_statistics(
+    profile_id: ResourceId, db: Db, year: StatsYear = None,
+) -> ReadingStatisticsResponse:
+    return BookReadingService(db).statistics(profile_id, year)
+
+
+@router.get("/profiles/{profile_id}/statistics/tags", response_model=TagReadingStatisticsResponse)
+def tag_reading_statistics(
+    profile_id: ResourceId, db: Db, year: StatsYear = None,
+) -> TagReadingStatisticsResponse:
+    return BookReadingService(db).tag_statistics(profile_id, year)
+
+
+@router.get("/statistics/family", response_model=FamilyReadingStatisticsResponse)
+def family_reading_statistics(db: Db, year: StatsYear = None) -> FamilyReadingStatisticsResponse:
+    return BookReadingService(db).family_statistics(year)
+
+
+@router.get("/statistics/family/tags", response_model=FamilyTagReadingStatisticsResponse)
+def family_tag_reading_statistics(db: Db, year: StatsYear = None) -> FamilyTagReadingStatisticsResponse:
+    return BookReadingService(db).family_tag_statistics(year)

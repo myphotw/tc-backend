@@ -8,6 +8,8 @@ from pydantic import (
     StringConstraints, model_validator,
 )
 
+from app.bookmanager.isbn import normalize_isbn
+
 
 ResourceId = Annotated[int, Field(ge=1, le=2_147_483_647)]
 PositiveInt = Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
@@ -20,10 +22,73 @@ BookTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 SeriesPart = Literal["main", "side_story"]
 Ownership = Literal["owned", "unowned", "all"]
 UtcTimestamp = Annotated[AwareDatetime, AfterValidator(lambda value: value.astimezone(timezone.utc))]
+IsbnInput = Annotated[str, StringConstraints(max_length=32)]
+TagName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+Rating = Annotated[int, Field(strict=True, ge=1, le=5)]
+ReviewText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=10_000)]
+
+
+def _normalize_tags(tags: list[str]) -> list[str]:
+    by_key: dict[str, str] = {}
+    for tag in tags:
+        by_key.setdefault(tag.casefold(), tag)
+    return list(by_key.values())
+
+
+BookTags = Annotated[list[TagName], Field(max_length=30), AfterValidator(_normalize_tags)]
+OptionalIsbn = Annotated[IsbnInput | None, AfterValidator(normalize_isbn)]
 
 
 class WriteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+CatalogKind = Literal["categories", "tags", "countries"]
+CatalogOrder = Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
+KdcCode = Annotated[str, StringConstraints(pattern=r"^[0-9]{3}$")]
+
+
+class CatalogNameCreate(WriteRequest):
+    name: TagName
+    is_active: StrictBool = True
+    sort_order: CatalogOrder = 0
+
+
+class CatalogNamePatch(WriteRequest):
+    name: TagName | None = None
+    is_active: StrictBool | None = None
+    sort_order: CatalogOrder | None = None
+
+    @model_validator(mode="after")
+    def validate_patch(self) -> CatalogNamePatch:
+        if not self.model_fields_set or any(getattr(self, field) is None for field in self.model_fields_set):
+            raise ValueError("Provide at least one field, without null values")
+        return self
+
+
+class CatalogNameResponse(BaseModel):
+    id: ResourceId
+    name: str
+    is_active: bool
+    sort_order: int
+    book_count: int
+
+
+class CatalogDeletionEligibility(BaseModel):
+    can_delete: bool
+    book_count: int
+
+
+class KdcActivation(WriteRequest):
+    is_active: StrictBool
+
+
+class KdcResponse(BaseModel):
+    code: KdcCode
+    name: str
+    parent_code: KdcCode | None
+    is_active: bool
+    effective_is_active: bool
 
 
 class ProfileWrite(WriteRequest):
@@ -53,10 +118,28 @@ class SeriesResponse(BaseModel):
     created_at: UtcTimestamp
 
 
-class BookCreate(WriteRequest):
+class BookClassificationWrite(WriteRequest):
+    primary_category_id: PositiveInt | None = None
+    tag_ids: Annotated[list[PositiveInt], Field(max_length=30)] | None = None
+    original_country_id: PositiveInt | None = None
+    kdc_code: KdcCode | None = None
+
+    @model_validator(mode="after")
+    def validate_classification_fields(self) -> BookClassificationWrite:
+        fields = self.model_fields_set
+        if {"primary_category", "primary_category_id"} <= fields or {"tags", "tag_ids"} <= fields:
+            raise ValueError("Use either legacy names or catalog IDs for each classification")
+        if "tag_ids" in fields and self.tag_ids is None:
+            raise ValueError("tag_ids cannot be null; use [] to remove tags")
+        return self
+
+
+class BookCreate(BookClassificationWrite):
     title: BookTitle
     author: Text300 = ""
     publisher: Text200 = ""
+    isbn: OptionalIsbn = None
+    tags: BookTags = Field(default_factory=list)
     primary_category: Text100 | None = None
     published_at: date | None = None
     storage_location: Text200 | None = None
@@ -67,10 +150,12 @@ class BookCreate(WriteRequest):
     series_volume: PositiveInt | None = None
 
 
-class BookUpdate(WriteRequest):
+class BookUpdate(BookClassificationWrite):
     title: BookTitle | None = None
     author: Text300 | None = None
     publisher: Text200 | None = None
+    isbn: OptionalIsbn = None
+    tags: BookTags | None = None
     primary_category: Text100 | None = None
     published_at: date | None = None
     storage_location: Text200 | None = None
@@ -84,7 +169,7 @@ class BookUpdate(WriteRequest):
     def validate_patch(self) -> BookUpdate:
         if not self.model_fields_set:
             raise ValueError("at least one mutable field is required")
-        for name in ("title", "author", "publisher"):
+        for name in ("title", "author", "publisher", "tags"):
             if name in self.model_fields_set and getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be null")
         return self
@@ -101,7 +186,15 @@ class BookResponse(BaseModel):
     title: str
     author: str
     publisher: str
+    isbn: str | None
+    tags: list[str]
     primary_category: str | None
+    primary_category_id: ResourceId | None
+    tag_ids: list[ResourceId]
+    original_country_id: ResourceId | None
+    original_country: str | None
+    kdc_code: KdcCode | None
+    kdc_name: str | None
     published_at: date | None
     storage_location: str | None
     shelf_number: str | None
@@ -114,3 +207,89 @@ class BookResponse(BaseModel):
     unowned_at: UtcTimestamp | None
     registered_at: UtcTimestamp
     updated_at: UtcTimestamp
+
+
+class BookIsbnCheckResponse(BaseModel):
+    isbn: str
+    exists: bool
+    book_id: ResourceId | None
+    is_owned: bool | None
+
+
+class BookDeletionEligibility(BaseModel):
+    book_id: ResourceId
+    can_delete: bool
+    unowned_at: UtcTimestamp | None
+    reading_record_count: int
+    reason: Literal["BOOKMANAGER_BOOK_MUST_BE_UNOWNED", "BOOKMANAGER_BOOK_HAS_READING_RECORDS"] | None
+
+
+class ReadingRecordUpdate(WriteRequest):
+    is_read: StrictBool | None = None
+    read_on: date | None = None
+    rating: Rating | None = None
+    review: ReviewText | None = None
+
+    @model_validator(mode="after")
+    def validate_patch(self) -> ReadingRecordUpdate:
+        if not self.model_fields_set:
+            raise ValueError("at least one mutable field is required")
+        if "is_read" in self.model_fields_set and self.is_read is None:
+            raise ValueError("is_read cannot be null")
+        return self
+
+
+class ReadingRecordResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    profile_id: ResourceId
+    book_id: ResourceId
+    is_read: bool
+    read_on: date | None
+    rating: int | None
+    review: str | None
+    created_at: UtcTimestamp | None
+    updated_at: UtcTimestamp | None
+
+
+class ReadingMonthCount(BaseModel):
+    month: int
+    books_read: int
+
+
+class ReadingStatisticsResponse(BaseModel):
+    profile_id: ResourceId
+    year: int | None
+    books_read: int
+    by_month: list[ReadingMonthCount]
+
+
+class FamilyReadingMonthCount(ReadingMonthCount):
+    unique_books_read: int
+
+
+class FamilyReadingStatisticsResponse(BaseModel):
+    year: int | None
+    books_read: int
+    unique_books_read: int
+    by_month: list[FamilyReadingMonthCount]
+
+
+class TagReadingCount(BaseModel):
+    tag: str
+    book_count: int
+    weighted_books: float
+    percent_tenths: int
+
+
+class TagReadingStatisticsResponse(BaseModel):
+    profile_id: ResourceId
+    year: int | None
+    tagged_books: int
+    items: list[TagReadingCount]
+
+
+class FamilyTagReadingStatisticsResponse(BaseModel):
+    year: int | None
+    tagged_books: int
+    items: list[TagReadingCount]

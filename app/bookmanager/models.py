@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy import (
     CheckConstraint, Column, Date, DateTime, ForeignKey, Identity, Index,
-    Integer, String, func,
+    Boolean, Integer, String, Text, UniqueConstraint, false, func, true,
 )
 from sqlalchemy.orm import relationship
 
@@ -37,6 +37,39 @@ class Series(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+class CatalogNameMixin:
+    id = Column(Integer, Identity(always=True), primary_key=True)
+    name = Column(String(100), nullable=False)
+    name_key = Column(String(300), nullable=False, unique=True)
+    is_active = Column(Boolean, nullable=False, server_default=true())
+    sort_order = Column(Integer, nullable=False, server_default="0")
+
+
+class PrimaryCategory(CatalogNameMixin, Base):
+    __tablename__ = "bookmanager_primary_categories"
+    __table_args__ = {"info": migration_managed_schema_info()}
+
+
+class CatalogTag(CatalogNameMixin, Base):
+    __tablename__ = "bookmanager_tags"
+    __table_args__ = {"info": migration_managed_schema_info()}
+
+
+class OriginalCountry(CatalogNameMixin, Base):
+    __tablename__ = "bookmanager_original_countries"
+    __table_args__ = {"info": migration_managed_schema_info()}
+
+
+class KdcClassification(Base):
+    __tablename__ = "bookmanager_kdc_classifications"
+    __table_args__ = {"info": migration_managed_schema_info()}
+
+    code = Column(String(3), primary_key=True)
+    name = Column(String(100), nullable=False)
+    parent_code = Column(String(3), ForeignKey("bookmanager_kdc_classifications.code", ondelete="RESTRICT"))
+    is_active = Column(Boolean, nullable=False, server_default=true())
+
+
 class Book(Base):
     __tablename__ = "bookmanager_books"
     __table_args__ = (
@@ -54,6 +87,10 @@ class Book(Base):
         ),
         Index("ix_bookmanager_books_ownership_registered", "unowned_at", "registered_at", "id"),
         Index("ix_bookmanager_books_series_order", "series_id", "series_part", "series_volume", "id"),
+        Index("ix_bookmanager_books_primary_category_id", "primary_category_id"),
+        Index("ix_bookmanager_books_original_country_id", "original_country_id"),
+        Index("ix_bookmanager_books_kdc_code", "kdc_code"),
+        UniqueConstraint("isbn", name="uq_bookmanager_books_isbn"),
         {"info": migration_managed_schema_info()},
     )
 
@@ -61,7 +98,11 @@ class Book(Base):
     title = Column(String(300), nullable=False)
     author = Column(String(300), nullable=False, server_default="")
     publisher = Column(String(200), nullable=False, server_default="")
+    isbn = Column(String(13))
     primary_category = Column(String(100))
+    primary_category_id = Column(Integer, ForeignKey("bookmanager_primary_categories.id", ondelete="RESTRICT"))
+    original_country_id = Column(Integer, ForeignKey("bookmanager_original_countries.id", ondelete="RESTRICT"))
+    kdc_code = Column(String(3), ForeignKey("bookmanager_kdc_classifications.code", ondelete="RESTRICT"))
     published_at = Column(Date)
     storage_location = Column(String(200))
     shelf_number = Column(String(100))
@@ -80,6 +121,25 @@ class Book(Base):
     )
 
     series = relationship(Series)
+    country = relationship(OriginalCountry)
+    kdc = relationship(KdcClassification)
+    tag_rows = relationship("BookTag", cascade="all, delete-orphan", passive_deletes=True)
+
+    @property
+    def tags(self) -> list[str]:
+        return [tag.name for tag in sorted(self.tag_rows, key=lambda item: item.tag_key)]
+
+    @property
+    def tag_ids(self) -> list[int]:
+        return [tag.tag_id for tag in sorted(self.tag_rows, key=lambda item: item.tag_key) if tag.tag_id is not None]
+
+    @property
+    def original_country(self) -> str | None:
+        return self.country.name if self.country is not None else None
+
+    @property
+    def kdc_name(self) -> str | None:
+        return self.kdc.name if self.kdc is not None else None
 
     @property
     def is_owned(self) -> bool:
@@ -88,3 +148,65 @@ class Book(Base):
     @property
     def series_name(self) -> str | None:
         return self.series.name if self.series is not None else None
+
+
+class BookTag(Base):
+    __tablename__ = "bookmanager_book_tags"
+    __table_args__ = (
+        UniqueConstraint("book_id", "tag_id", name="uq_bookmanager_book_tags_book_tag"),
+        Index("ix_bookmanager_book_tags_tag_id", "tag_id"),
+        {"info": migration_managed_schema_info()},
+    )
+
+    book_id = Column(
+        Integer,
+        ForeignKey("bookmanager_books.id", name="fk_bookmanager_book_tags_book", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    tag_key = Column(String(300), primary_key=True)
+    name = Column(String(100), nullable=False)
+    tag_id = Column(Integer, ForeignKey("bookmanager_tags.id", ondelete="RESTRICT"))
+
+
+class BookReadingRecord(Base):
+    __tablename__ = "bookmanager_reading_records"
+    __table_args__ = (
+        CheckConstraint(
+            "rating IS NULL OR rating BETWEEN 1 AND 5",
+            name="ck_bookmanager_reading_records_rating",
+        ),
+        CheckConstraint(
+            "NOT is_read OR read_on IS NOT NULL",
+            name="ck_bookmanager_reading_records_read_on",
+        ),
+        Index("ix_bookmanager_reading_records_book", "book_id"),
+        Index("ix_bookmanager_reading_records_profile_read_on", "profile_id", "read_on"),
+        {"info": migration_managed_schema_info()},
+    )
+
+    profile_id = Column(
+        Integer,
+        ForeignKey(
+            "bookmanager_profiles.id",
+            name="fk_bookmanager_reading_records_profile",
+            ondelete="RESTRICT",
+        ),
+        primary_key=True,
+    )
+    book_id = Column(
+        Integer,
+        ForeignKey(
+            "bookmanager_books.id",
+            name="fk_bookmanager_reading_records_book",
+            ondelete="RESTRICT",
+        ),
+        primary_key=True,
+    )
+    is_read = Column(Boolean, nullable=False, server_default=false())
+    read_on = Column(Date)
+    rating = Column(Integer)
+    review = Column(Text)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
+    )

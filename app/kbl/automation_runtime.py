@@ -23,8 +23,8 @@ from app.kbl.sync_lock import KBL_AUTOMATION_LOCK, KBL_COMPARISON_LOCK, try_kbl_
 
 
 REQUIRED_REVISION = "20261213_0021"
-# The BookManager revision only adds isolated catalog tables.
-COMPATIBLE_REVISIONS = frozenset({REQUIRED_REVISION, "20261214_0022"})
+# These BookManager revisions leave the KBL schema unchanged.
+COMPATIBLE_REVISIONS = frozenset({REQUIRED_REVISION, "20261214_0022", "20261215_0023", "20261215_0024"})
 HEARTBEAT_PATH = Path("/tmp/kbl-automation-health.json")
 HEARTBEAT_MAX_AGE = 240
 OWNER_CHECK_SECONDS = 5

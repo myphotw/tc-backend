@@ -34,6 +34,168 @@ include credentials, configuration paths, or database connection details.
 An unset token retains LAN development compatibility, but must not be used for
 external deployment.
 
+## BookManager 도서 관리 및 독서 기록
+
+모든 경로는 기존 BookManager 인증을 사용하며 아래 표의 경로 앞에는
+`/api/bookmanager`를 붙입니다. 프로필·시리즈 생성 및 조회 경로는 그대로입니다.
+
+| 메서드 | 경로 | 요청 / 응답 |
+|---|---|---|
+| POST | `/books` | 수동 등록. `title` 필수, 기존 서지·보관·시리즈 필드와 `isbn`, `tags` 선택. `201 Book` |
+| PATCH | `/books/{book_id}` | 부분 수정. `200 Book` |
+| GET | `/books/isbn-check` | `isbn` 필수, 편집 중인 도서를 제외할 때 `exclude_book_id` 지정. `{isbn, exists, book_id, is_owned}` |
+| DELETE | `/books/{book_id}` | 일반 제거. DB 행을 유지하고 `unowned_at` 기록. `204` |
+| PATCH | `/books/{book_id}/ownership` | 기존 `{"is_owned": false}`로 제거, `true`로 복원. `200 Book` |
+| GET | `/books/{book_id}/deletion-eligibility` | `{book_id, can_delete, unowned_at, reading_record_count, reason}` |
+| DELETE | `/books/{book_id}/permanent` | `confirm_book_id`와 `expected_unowned_at` 쿼리 파라미터 필수. 성공 시 `204` |
+| GET | `/profiles/{profile_id}/reading-records` | 저장된 독서 기록 배열 |
+| GET / PATCH | `/profiles/{profile_id}/reading-records/{book_id}` | 단건 조회 / 부분 수정 및 최초 저장 |
+| DELETE | `/profiles/{profile_id}/reading-records/{book_id}` | 해당 프로필의 독서 기록 영구 삭제. `204` |
+| GET | `/profiles/{profile_id}/statistics` | 권 수와 연도별 월 집계. 선택 쿼리 `year` |
+| GET | `/profiles/{profile_id}/statistics/tags` | 태그별 집계. 선택 쿼리 `year` |
+| GET | `/statistics/family` | 활성 프로필 전체의 읽은 권 수·고유 도서 수. 선택 쿼리 `year` |
+| GET | `/statistics/family/tags` | 활성 프로필 전체의 태그별 집계. 선택 쿼리 `year` |
+
+등록 예: `{"title":"예제 도서","isbn":"9780306406157","tags":["SF","모험"],"series_id":7,"series_part":"main","series_volume":2}`.
+`Book` 상세·목록·시리즈 목록 응답에 `isbn`과 `tags`만 추가합니다.
+기존 `series_id`가 필요하며, 연결을 `null`로 지우면 권차/구분을 함께 해제합니다.
+PATCH에서 ISBN 생략은 보존, `null`은 해제입니다. ISBN-10은 ISBN-13으로
+정규화하며 제거된 도서도 중복 범위에 포함합니다. 조회가 중복이 없다고
+응답해도 저장에서 다시 강제되며, 충돌 시 `409 BOOKMANAGER_ISBN_ALREADY_EXISTS`입니다.
+`tags`는 생략하면 유지, 배열은 전체 교체, `[]`는 모두 해제합니다.
+태그는 최대 30개, 각 이름 최대 100자이고 공백 제거 및 대소문자 무시
+중복 제거를 적용합니다. 이 단계에 별도 태그 마스터는 없습니다.
+
+일반 제거는 반복해도 제거 시각을 갱신하지 않습니다. 기존 `ownership=owned`
+목록에서는 제외되지만 `unowned`와 `all` 및 직접 상세 조회에는 남습니다.
+영구 삭제 전에는 eligibility를 조회하고, 사용자 확인 후 해당 도서 ID와
+응답의 `unowned_at`을 변환하거나 자르지 않고 그대로 전달하세요.
+서버는 도서를 잠근 상태에서 소유 여부, 확인 시각, 독서 기록을 다시 검사합니다.
+소유 중이거나 독서 기록이 남아 있거나 제거 시각이 바뀌면 `409`입니다.
+비활성 프로필과 읽지 않음으로 바꾼 기록도 보호합니다. 영구 삭제는
+대상 도서와 그 태그만 삭제하며 프로필·시리즈를 삭제하지 않습니다.
+
+독서 기록 PATCH 예: `{"is_read":true,"read_on":"2026-12-15","rating":4,"review":"메모"}`.
+응답은 `{profile_id, book_id, is_read, read_on, rating, review, created_at, updated_at}`입니다.
+프로필·도서당 한 건이며, 미등록 단건 조회는 `is_read:false` 및 나머지 기록
+필드가 `null`인 기본값을 반환합니다. 목록은 실제 저장된 행만 반환합니다.
+처음 읽음 처리할 때는 `YYYY-MM-DD` 날짜가 필요합니다. 이후 PATCH 생략 필드는
+유지하고, 안 읽음으로 바꿔도 날짜와 메모는 자동 삭제하지 않습니다.
+평점은 정수 1~5이며 평점·리뷰는 `null`로 해제합니다. 비활성 프로필 기록은
+읽을 수 있지만 수정과 삭제는 `409 BOOKMANAGER_PROFILE_INACTIVE`입니다.
+DELETE는 해당 프로필·도서 조합의 기록 행만 삭제하며, 활성 프로필과 도서가
+존재하면 이미 기록이 없는 경우에도 본문 없이 `204`를 반환합니다.
+프로필 또는 도서가 없으면 `404`입니다. 삭제 후 단건 조회는 미등록 기본값을
+반환하며 목록과 개인·가족 통계에서 해당 기록을 제외합니다. 도서 영구 삭제
+검사에서는 남아 있는 다른 프로필의 기록만 계속 차단 사유가 됩니다.
+
+통계는 해당 프로필에서 현재 `is_read=true`인 **도서 한 권당 1회**를 집계합니다.
+제거된 도서도 독서 기록이 남아 있으면 포함합니다.
+`statistics`는 `{profile_id, year, books_read, by_month}`를 반환하며,
+연도 지정 시 `by_month`는 `{month, books_read}` 12개입니다. 연도를 생략하면
+전체 권 수와 빈 월별 배열을 반환합니다.
+`statistics/tags`는 `{profile_id, year, tagged_books, items}`를 반환합니다.
+각 항목은 `{tag, book_count, weighted_books, percent_tenths}`입니다.
+태그 없는 도서는 이 집계의 분모에 넣지 않고, 한 권의 비중을 현재 태그 수로
+나눕니다. 비어 있지 않은 결과의 `percent_tenths` 합은 1000(100.0%)입니다.
+재독 이벤트 및 과거 태그 스냅샷은 저장하지 않습니다.
+
+가족 통계는 서버에서 현재 활성 프로필의 읽음 기록만 조회합니다. 클라이언트
+프로필 목록을 받지 않습니다. 비활성 프로필이 다시 활성화되면 보존된 기록을
+재집계합니다. 읽음으로 남은 제거 도서는 개인 통계와 마찬가지로 포함합니다.
+
+- `/statistics/family`: `{year, books_read, unique_books_read, by_month}`.
+  `books_read`는 활성 프로필별 읽은 권 수의 합, `unique_books_read`는 해당
+  기간의 고유 도서 수입니다. 연도 지정 시 각 월의
+  `{month, books_read, unique_books_read}` 12개를 반환하며, 연도 생략 시 전체
+  기간 합계와 빈 `by_month` 배열을 반환합니다. 서로 다른 달에 같은 도서를
+  읽었으면 각 월에는 집계되지만 연간 고유 도서 수에는 한 번만 집계됩니다.
+- `/statistics/family/tags`: `{year, tagged_books, items}`. 개인 통계와 같은
+  항목 형식을 사용합니다. `tagged_books`와 항목의 `book_count`는
+  고유 도서가 아니라 활성 프로필·도서 조합 수입니다. 각 조합의 비중 1을
+  현재 태그에 나누고, 태그가 없는 기록은 비중 계산에서 제외합니다.
+
+## BookManager 공용 분류 설정
+
+공통 접두사는 `/api/bookmanager/catalog-settings`이며 기존 BookManager 인증을
+사용합니다. `{kind}`는 `categories`(대표 카테고리), `tags`, `countries`(원작 국가)입니다.
+
+| 메서드 | 경로 | 계약 |
+|---|---|---|
+| GET | `/{kind}?include_inactive=false` | 활성 목록이 기본. `true`는 관리용 전체 목록 |
+| POST | `/{kind}` | `{"name":"문학","is_active":true,"sort_order":0}`. 이름 필수, 나머지는 예의 값이 기본. `201` |
+| PATCH | `/{kind}/{entry_id}` | `name`, `is_active`, `sort_order` 부분 수정. `null` 불가 |
+| GET | `/{kind}/{entry_id}/deletion-eligibility` | `{can_delete, book_count}` |
+| DELETE | `/{kind}/{entry_id}` | 참조가 없을 때만 `204`; 하나라도 있으면 `409 BOOKMANAGER_CATALOG_IN_USE` |
+| GET | `/kdc?include_inactive=false` | KDC 코드 목록. 기본은 상위 분류까지 활성인 항목만 반환 |
+| PATCH | `/kdc/{code}` | `{"is_active":false}`로 코드의 자체 활성 상태 변경 |
+
+카테고리·태그·국가 응답은 `{id, name, is_active, sort_order, book_count}`입니다.
+이름 양끝 공백을 제거하고 Unicode casefold 기준으로 종류별 중복을 막습니다
+(`409 BOOKMANAGER_CATALOG_NAME_EXISTS`). 목록은 정렬 순서, 정규화된 이름,
+ID 순으로 정렬합니다. 제거된 도서도 참조 건수에 포함합니다. 연결된 항목을
+비활성화하면 도서에는 그대로 남고, 이름을 바꾸면 연결된 도서의 표시도
+갱신됩니다. 태그 마스터를 삭제해도 도서 연결을 자동으로 제거하지 않습니다.
+먼저 각 도서에서 태그를 해제하거나 마스터를 비활성화하세요.
+
+도서 POST·PATCH에 `primary_category_id`, `tag_ids`, `original_country_id`,
+`kdc_code`(예: `"810"`)를 보낼 수 있습니다. 응답은 이 네 필드와
+`original_country`, `kdc_name`을 추가하며 기존 `primary_category`, `tags`는
+유지합니다. PATCH에서 생략하면 유지, 단일 ID의 `null` 또는 `tag_ids: []`는
+연결 해제입니다. 태그 배열은 전체 교체입니다. 카테고리·태그는 같은 요청에서
+해당 문자열과 ID를 함께 보낼 수 없습니다. 기존 문자열 요청은 공용 이름을
+조회하거나 없으면 생성하며 표시 문자열을 보존합니다. 비활성 항목은 기존
+도서에서 유지할 수 있지만 새로 지정하면 `409 BOOKMANAGER_CATALOG_INACTIVE`입니다.
+
+KDC 응답은 `{code, name, parent_code, is_active, effective_is_active}`입니다.
+상위 분류를 비활성화하면 하위 코드의 자체 상태는 유지되지만 선택할 수 없습니다.
+공식 코드·표목·계층의 임의 생성·이름 변경·삭제는 제공하지 않습니다. 초기
+데이터는 [문화체육관광부가 공개한 KDC 제6판 분류표](https://www.mcst.go.kr/slibrary/contents/2023/06/05/9ff388c8-77db-4f56-93f7-7ac1ebddf9ad.pdf#page=1)의
+대분류 10개와 샘플에서 사용하던 검증된 코드 `810`, `820`, `910`만 포함합니다.
+전체 세분류표는 아니며 미수록 코드는 자동 추정하지 않습니다.
+
+## BookManager library catalog search
+
+`GET /api/bookmanager/catalog/search` uses the existing BookManager Backend
+Bearer policy. Supply at least one of `isbn`, `title`, `author`, or `publisher`.
+Nonblank filters are sent together to the provider. ISBN accepts 10 or 13
+characters after removing spaces and hyphens. A valid ISBN-10 is converted to
+ISBN-13 for lookup. Pagination uses `page` (from 1, default 1) and `page_size`
+(1–50, default 20).
+
+The response is `{page, page_size, total_count, items}`. A valid search with no
+matches returns HTTP 200 with `total_count: 0` and `items: []`. A page beyond the
+last may have an empty `items` list and a nonzero total. Results have no local
+BookManager book ID and do not write to the database.
+
+Each item contains nullable strings: `isbn`, `title`, `author`, `publisher`,
+`edition`, `pages`, `planned_publication_date`, `planned_price`,
+`revised_price`, `cover_url`, `table_of_contents`, `table_of_contents_url`,
+`description`, `description_url`, `review`, `review_url`, `publication_form`,
+`publication_form_detail`, `series_title`, and `volume`. The planned
+publication date is not the actual publication date. Page and price strings
+keep provider formatting, and text fields do not stand in for missing files
+or vice versa. The cover URL is taken from the provider; there is no
+BookManager thumbnail URL synthesis or image proxy.
+
+Configure `BOOKMANAGER_NLK_ISBN_API_KEY` in the **backend process/container
+environment** using the deployment's secret configuration. Do not send it in
+Flutter configuration. An unset key does not prevent startup or affect the
+existing BookManager APIs.
+
+| HTTP | `detail.code` | Meaning |
+|---|---|---|
+| 422 | `BOOKMANAGER_NLK_SEARCH_REQUIRED` | All search filters are missing or blank. Invalid field values also return FastAPI's standard 422 validation response. |
+| 503 | `BOOKMANAGER_NLK_NOT_CONFIGURED` | The backend has no library API key. |
+| 502 | `BOOKMANAGER_NLK_AUTH_FAILED` | The library rejected its API credential. |
+| 502 | `BOOKMANAGER_NLK_UPSTREAM_ERROR` | The library returned an API or HTTP error. |
+| 502 | `BOOKMANAGER_NLK_INVALID_RESPONSE` | The library response cannot be decoded as search results. |
+| 502 | `BOOKMANAGER_NLK_NETWORK_ERROR` | The backend could not connect to or read from the library. |
+| 504 | `BOOKMANAGER_NLK_TIMEOUT` | The library connection or read timed out. |
+
+Provider field names and error codes are from the [National Library of Korea
+ISBN API reference](https://www.nl.go.kr/NL/contents/N31101030500.do).
+
 ## External API Centralization (Phase 1)
 
 All provider credentials remain server-side. Provider response bodies are

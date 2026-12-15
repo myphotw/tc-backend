@@ -61,7 +61,9 @@ base
   -> 20261206_0019 (KBL device installations)
   -> 20261206_0020 (KBL push observation and outbox)
   -> 20261213_0021 (KBL 60-, 30-, and 15-minute reminder types)
-  -> 20261214_0022 (BookManager catalog, head)
+  -> 20261214_0022 (BookManager catalog)
+  -> 20261215_0023 (BookManager ISBN, tags, and reading records)
+  -> 20261215_0024 (BookManager classification catalogs, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -93,6 +95,30 @@ schema because of an index-name difference. The fingerprint instead requires:
 These checks identify the known TC-Backend production contract without trying
 to reproduce every column or index. The immutable selection and its rationale
 are defined in `migrations/baseline.py`.
+
+`20261215_0023` adds a nullable unique ISBN to the existing BookManager catalog
+and creates two migration-owned tables for book tags and per-profile reading
+records. Existing books keep NULL ISBNs. No rows are seeded, backfilled, or
+deleted. Apply with the normal guarded Alembic upgrade before starting the new
+backend. The unique constraint and nullable column are ordinary PostgreSQL DDL;
+schedule the upgrade with the normal table-lock precautions. Downgrade refuses
+to run if any of the new fields/tables contain data. Once in use, roll forward
+instead of dropping the expansion.
+
+`20261215_0024` adds catalog tables, nullable references, and lookup indexes.
+The online, transactional backfill groups nonblank legacy category and tag
+names by Python `strip().casefold()`; first values in primary-key order supply
+the catalog display names. It writes only the new IDs to existing rows; original
+category strings, tag names, tag keys, and book associations are not overwritten.
+Blank legacy values stay unlinked. A mismatched legacy tag key aborts the
+transaction for manual review rather than guessing or deleting a reference.
+Original country and KDC codes are not inferred for existing books.
+
+Stop old BookManager writers during the upgrade and switch them to the new
+backend before resuming writes; older backend code would bypass catalog linking.
+The migration rejects offline SQL generation because the backfill inspects rows.
+It does not provide an automatic downgrade that would lose catalog state; use
+roll-forward or a reviewed restore.
 
 ## Operator CLI
 

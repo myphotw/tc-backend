@@ -14,6 +14,39 @@ preserving the `common_files` node, common raw metadata/tag rows and every
 AstroJournal edge/record. A single `MemoryKeeperReset` row is appended to the
 existing `common_change_events` feed.
 
+BookManager 관리 스키마 (`20261215_0023`):
+
+```mermaid
+erDiagram
+    bookmanager_series |o--o{ bookmanager_books : groups
+    bookmanager_books ||--o{ bookmanager_book_tags : tags
+    bookmanager_books ||--o{ bookmanager_reading_records : recorded_for
+    bookmanager_profiles ||--o{ bookmanager_reading_records : writes
+    bookmanager_primary_categories |o--o{ bookmanager_books : classifies
+    bookmanager_original_countries |o--o{ bookmanager_books : originates
+    bookmanager_kdc_classifications |o--o{ bookmanager_books : classifies
+    bookmanager_kdc_classifications |o--o{ bookmanager_kdc_classifications : contains
+    bookmanager_tags |o--o{ bookmanager_book_tags : catalogs
+```
+
+- `bookmanager_books`: numeric PK; nullable unique `isbn`; nullable series FK
+  with RESTRICT; `unowned_at` distinguishes removed and currently owned books.
+- `bookmanager_book_tags`: composite PK `(book_id, tag_key)`, with original
+  display name. Book-owned tags cascade only on permanent deletion.
+- `bookmanager_primary_categories`, `bookmanager_tags`,
+  `bookmanager_original_countries`: integer PK, unique normalized name,
+  activation flag and sort order. `0024` adds nullable `primary_category_id`,
+  `original_country_id`, `kdc_code` to books and `tag_id` to book tags.
+  Catalog FKs use RESTRICT; the unique `(book_id, tag_id)` prevents duplicate
+  catalog tag links. Legacy display strings remain in place.
+- `bookmanager_kdc_classifications`: three-digit KDC code PK, official name,
+  nullable parent code FK, and activation flag independent of the parent.
+- `bookmanager_reading_records`: composite PK `(profile_id, book_id)`, both FKs
+  RESTRICT. Holds `is_read`, `read_on`, `rating`, `review`, and timestamps.
+  An index on `book_id` supports deletion checks; `(profile_id, read_on)`
+  supports statistics and year filtering. Profile deactivation or book removal
+  does not delete records.
+
 ```mermaid
 erDiagram
     common_files ||--o| common_file_metadata : has
