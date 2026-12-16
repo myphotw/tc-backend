@@ -154,6 +154,46 @@ KDC 응답은 `{code, name, parent_code, is_active, effective_is_active}`입니�
 대분류 10개와 샘플에서 사용하던 검증된 코드 `810`, `820`, `910`만 포함합니다.
 전체 세분류표는 아니며 미수록 코드는 자동 추정하지 않습니다.
 
+## BookManager 도서 표지
+
+다음 경로는 BookManager의 기존 Bearer 인증을 사용합니다. 도서 `POST`·`PATCH`
+요청은 변경하지 않았습니다. 책을 등록한 뒤 응답의 `id`로 표지를 등록합니다.
+
+| 메서드 | 경로 | 응답 |
+|---|---|---|
+| PUT | `/api/bookmanager/books/{book_id}/cover` | multipart `file` 한 개; 신규·교체 모두 `200`과 표지 메타데이터 |
+| GET | `/api/bookmanager/books/{book_id}/cover/thumbnail` | 최장 변 320px JPEG |
+| GET | `/api/bookmanager/books/{book_id}/cover/large` | 최장 변 1600px JPEG |
+| DELETE | `/api/bookmanager/books/{book_id}/cover` | 해당 표지만 제거, `204` |
+
+응답과 도서 목록·상세의 `cover` 객체에는 `cover_id`, `original_sha256`, 생성·수정 시각,
+각 `original`·`thumbnail`·`large`의 `*_mime_type`, `*_size_bytes`,
+`*_width`, `*_height`가 있습니다. 표지 없는 책은 `cover: null`입니다.
+저장소 경로나 원본 다운로드 URL은 노출하지 않습니다. 표시 이미지는
+확대하지 않고, `cover_id`는 교체 때마다 바뀌므로 앱 캐시를 구분할 수 있습니다.
+
+신규 앱은 이미지 GET과 DELETE에 `?expected_cover_id=<UUID>`를 붙입니다.
+GET 성공의 `X-Book-Cover-Id`가 요청 UUID와 일치할 때만 해당 버전으로
+이미지를 캐시합니다. 현재 표지가 요청과 다르면 `409`와
+`detail: {"code": "BOOKMANAGER_COVER_CHANGED", "message": "...", "current_cover_id": "<UUID>"}`
+를 반환하며, 삭제는 실행하지 않습니다. 이미 표지가 없다면 기존처럼
+`404 BOOKMANAGER_COVER_NOT_FOUND`입니다.
+
+PUT도 같은 쿼리를 사용할 수 있으며 새 표지에 한해 `expected_cover_id=none`을
+지원합니다. 조건부 PUT의 표지 버전이 이미 바뀌었더라도 서버에 같은 SHA-256의
+원본이 등록되어 있으면 새 파일을 만들지 않고 현재 표지를 반환합니다.
+앱은 응답 유실 시 도서 상세의 `cover.original_sha256`부터 확인합니다.
+조건을 생략한 구버전 호출은 기존 동작을 유지하지만 버전 충돌 보호는 받지
+않습니다. 신버전 앱을 배포하기 전에 백엔드를 먼저 업데이트합니다.
+
+서버는 실제 파일이 정적 JPEG/PNG인지 검사합니다. 파일은 최대 10,000,000
+바이트, 한 변 8,000px 및 2,000만 픽셀 이하여야 합니다. 표지나 이미지 파일이
+없으면 `404 BOOKMANAGER_COVER_NOT_FOUND`, 파일 또는 픽셀 한도 초과는 `413`,
+미지원 또는 손상 이미지는 `415 BOOKMANAGER_COVER_INVALID_IMAGE`, multipart
+파일 누락·빈 파일은 `422`, 스토리지 I/O 실패는 `503`입니다. 존재하지 않는
+도서는 기존 `404 Book not found`를 반환합니다. 도서 일반 제거는 표지를
+보존하고, 도서 영구 삭제와 표지 제거는 파일 정리를 요청합니다.
+
 ## BookManager library catalog search
 
 `GET /api/bookmanager/catalog/search` uses the existing BookManager Backend

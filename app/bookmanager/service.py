@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.bookmanager.catalog_settings import BOOK_CLASSIFICATION_FIELDS, BookCatalogSettings, lock_catalog
+from app.bookmanager.cover_service import BookCoverService
 from app.bookmanager.isbn import normalize_isbn
 from app.bookmanager.models import Book, BookReadingRecord, Profile, Series
 from app.bookmanager.schemas import (
@@ -97,6 +98,7 @@ class BookManagerService:
     ) -> list[BookResponse]:
         query = select(Book).options(
             selectinload(Book.series), selectinload(Book.tag_rows), selectinload(Book.country), selectinload(Book.kdc),
+            selectinload(Book.cover),
         )
         if ownership == "owned":
             query = query.where(Book.unowned_at.is_(None))
@@ -203,6 +205,7 @@ class BookManagerService:
                 "code": "BOOKMANAGER_DELETE_CONFIRMATION_MISMATCH",
                 "message": "confirm_book_id must match the requested book ID",
             })
+        covers = BookCoverService(self.db)
         with self.db.begin():
             # Reading writes acquire this same lock before inserting a record.
             book = self._get_book(book_id, lock=True)
@@ -218,7 +221,12 @@ class BookManagerService:
                     "code": "BOOKMANAGER_DELETE_CONFIRMATION_STALE",
                     "message": "Review the current removal timestamp and confirm again",
                 })
+            cover_id = covers.unlink_in_transaction(book.id)
+            if cover_id is not None:
+                self.db.flush()  # The cover FK is RESTRICT until the cleanup task is recorded.
             self.db.delete(book)
+        if cover_id is not None:
+            covers.try_cleanup(cover_id)
 
     def _deletion_eligibility(self, book: Book) -> BookDeletionEligibility:
         count = self.db.scalar(

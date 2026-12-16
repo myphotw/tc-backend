@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.bookmanager.catalog_schemas import CatalogSearchQuery, CatalogSearchResponse
 from app.bookmanager.catalog_service import BookCatalogService
 from app.bookmanager.catalog_settings_router import router as catalog_settings_router
+from app.bookmanager.cover_router import router as cover_router
 from app.bookmanager.reading_service import BookReadingService
 from app.bookmanager.schemas import (
     BookCreate, BookDeletionEligibility, BookIsbnCheckResponse, BookOwnershipUpdate,
@@ -22,6 +23,7 @@ from app.common.database import get_db
 
 router = APIRouter(prefix="/api/bookmanager", tags=["BookManager"])
 router.include_router(catalog_settings_router)
+router.include_router(cover_router)
 Db = Annotated[Session, Depends(get_db)]
 StatsYear = Annotated[int | None, Query(ge=1, le=9998)]
 

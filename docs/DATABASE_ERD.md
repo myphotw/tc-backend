@@ -14,7 +14,7 @@ preserving the `common_files` node, common raw metadata/tag rows and every
 AstroJournal edge/record. A single `MemoryKeeperReset` row is appended to the
 existing `common_change_events` feed.
 
-BookManager 관리 스키마 (`20261215_0023`):
+BookManager 관리 스키마 (`20261216_0025` 기준):
 
 ```mermaid
 erDiagram
@@ -27,6 +27,7 @@ erDiagram
     bookmanager_kdc_classifications |o--o{ bookmanager_books : classifies
     bookmanager_kdc_classifications |o--o{ bookmanager_kdc_classifications : contains
     bookmanager_tags |o--o{ bookmanager_book_tags : catalogs
+    bookmanager_books ||--o| bookmanager_book_covers : displays
 ```
 
 - `bookmanager_books`: numeric PK; nullable unique `isbn`; nullable series FK
@@ -41,6 +42,10 @@ erDiagram
   catalog tag links. Legacy display strings remain in place.
 - `bookmanager_kdc_classifications`: three-digit KDC code PK, official name,
   nullable parent code FK, and activation flag independent of the parent.
+- `bookmanager_book_covers`: UUID PK, unique book FK (RESTRICT), original SHA-256,
+  plus relative paths, MIME types, byte counts and dimensions for three variants.
+  `bookmanager_book_cover_cleanup` uses an independent UUID key to retain
+  publication reservations and post-commit cleanup requests.
 - `bookmanager_reading_records`: composite PK `(profile_id, book_id)`, both FKs
   RESTRICT. Holds `is_read`, `read_on`, `rating`, `review`, and timestamps.
   An index on `book_id` supports deletion checks; `(profile_id, read_on)`

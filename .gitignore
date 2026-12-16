@@ -46,6 +46,7 @@ dist/
 
 # Local runtime / storage
 PhotoPlatform/
+BookManagerData/
 backup/
 watcher_data/
 

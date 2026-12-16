@@ -38,11 +38,17 @@ services:
 
     environment:
       <<: *app-environment
+      BOOKMANAGER_COVER_ROOT: /data/BookManager/covers
       KBL_FCM_SERVICE_ACCOUNT_FILE: /run/secrets/kbl-fcm-service-account.json
 
     volumes:
       - *photo-platform-mount
       - *google-vision-mount
+      - type: bind
+        source: /volume1/Server/BookManager/covers
+        target: /data/BookManager/covers
+        bind:
+          create_host_path: false
       - type: bind
         source: /volume1/Server/Secrets/KBLFirebase/kbl-fcm-sender.json
         target: /run/secrets/kbl-fcm-service-account.json

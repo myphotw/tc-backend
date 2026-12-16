@@ -1,22 +1,29 @@
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from io import BytesIO
 from threading import Barrier
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image, PngImagePlugin
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from app.bookmanager.routers import router
+from app.bookmanager import cover_storage
+from app.bookmanager.cover_service import BookCoverService
+from app.bookmanager.cover_storage import BookCoverStorage
 from app.bookmanager.schemas import BookCreate
 from app.bookmanager.service import BookManagerService
+from app.common.config import settings
 from app.common.database import get_db
 from scripts.db_migrate import run_stamp_baseline, run_upgrade
 from tests.integration.postgresql.support import create_legacy_schema, run_with_engine_patch
 
 
 pytestmark = pytest.mark.postgresql_integration
-REVISION = "20261215_0024"
+REVISION = "20261216_0025"
 BASE = "/api/bookmanager"
 
 
@@ -69,6 +76,180 @@ def test_profile_seed_and_soft_deactivation(client):
         default["id"], False, profile["id"],
     )
     assert inactive["deactivated_at"] is not None
+
+
+def _cover_png(color: str = "blue") -> bytes:
+    output = BytesIO()
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Comment", "test-only original metadata")
+    with Image.new("RGB", (480, 240), color) as image:
+        image.save(output, format="PNG", pnginfo=info)
+    return output.getvalue()
+
+
+def test_book_cover_preserves_original_and_cleans_files_on_permanent_book_delete(client, monkeypatch, tmp_path):
+    root = tmp_path / "covers"
+    monkeypatch.setattr(settings, "BOOKMANAGER_COVER_ROOT", root)
+    book = client.post(f"{BASE}/books", json={"title": "표지 도서"}).json()
+    assert book["cover"] is None
+    path = f"{BASE}/books/{book['id']}"
+    cover_path = f"{path}/cover"
+    assert client.get(f"{cover_path}/thumbnail").status_code == 404
+
+    source = _cover_png()
+    uploaded = client.put(cover_path, files={"file": ("misleading.jpg", source, "image/jpeg")})
+    assert uploaded.status_code == 200
+    metadata = uploaded.json()
+    assert metadata["original_mime_type"] == "image/png"
+    assert metadata["original_size_bytes"] == len(source)
+    assert not any("path" in key for key in metadata)
+    assert client.get(path).json()["cover"] == metadata
+    assert client.get(f"{BASE}/books").json()[0]["cover"] == metadata
+    original, = (root / "original").glob("*.png")
+    assert original.read_bytes() == source
+    for variant, size in (("thumbnail", (320, 160)), ("large", (480, 240))):
+        returned = client.get(f"{cover_path}/{variant}")
+        assert returned.status_code == 200
+        assert returned.headers["content-type"] == "image/jpeg"
+        with Image.open(BytesIO(returned.content)) as image:
+            assert image.size == size and not image.getexif()
+        assert b"test-only original metadata" not in returned.content
+
+    assert client.delete(path).status_code == 204
+    assert original.is_file() and client.get(f"{cover_path}/large").status_code == 200
+    eligibility = client.get(f"{path}/deletion-eligibility").json()
+    response = client.delete(f"{path}/permanent", params={
+        "confirm_book_id": book["id"], "expected_unowned_at": eligibility["unowned_at"],
+    })
+    assert response.status_code == 204
+    assert all(not list((root / folder).iterdir()) for folder in ("original", "thumb", "large"))
+
+
+def test_failed_cover_put_preserves_existing_cover_and_no_reading_data_is_removed(
+    client, migrated_engine, monkeypatch, tmp_path,
+):
+    root = tmp_path / "covers"
+    monkeypatch.setattr(settings, "BOOKMANAGER_COVER_ROOT", root)
+    book = client.post(f"{BASE}/books", json={"title": "보존할 책"}).json()
+    path = f"{BASE}/books/{book['id']}"
+    cover_path = f"{path}/cover"
+    profile = client.get(f"{BASE}/profiles").json()[0]
+    record_path = f"{BASE}/profiles/{profile['id']}/reading-records/{book['id']}"
+    reading = client.patch(record_path, json={"is_read": True, "read_on": "2026-12-16"}).json()
+    first = client.put(cover_path, files={"file": ("first.png", _cover_png(), "image/png")})
+    assert first.status_code == 200
+    assert client.put(cover_path, files={"file": ("fake.png", b"not an image", "image/png")}).status_code == 415
+    too_large = client.put(cover_path, files={
+        "file": ("large.png", b"x" * 10_100_000, "image/png"),
+    })
+    assert too_large.status_code == 413
+    with monkeypatch.context() as patch:
+        patch.setattr(cover_storage, "MAX_COVER_PIXELS", 100)
+        excessive_pixels = client.put(cover_path, files={"file": ("pixels.png", _cover_png(), "image/png")})
+        assert excessive_pixels.status_code == 413
+        assert excessive_pixels.json()["detail"]["code"] == "BOOKMANAGER_COVER_PIXEL_LIMIT"
+    assert client.get(path).json()["cover"] == first.json()
+    publish = BookCoverStorage.publish
+
+    def fail_after_publish(storage, prepared):
+        publish(storage, prepared)
+        raise OSError("simulated publication interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BookCoverStorage, "publish", fail_after_publish)
+        rejected = client.put(cover_path, files={"file": ("second.png", _cover_png("green"), "image/png")})
+        assert rejected.status_code == 503
+        assert client.get(path).json()["cover"] == first.json()
+        assert len(list((root / "original").iterdir())) == 1
+
+    source = _cover_png("green")
+    second = client.put(cover_path, files={"file": ("second.png", source, "image/png")})
+    assert second.status_code == 200
+    assert second.json()["cover_id"] != first.json()["cover_id"]
+    assert len(list((root / "original").iterdir())) == 1
+    with migrated_engine.connect() as connection:
+        assert connection.execute(text(
+            "SELECT original_sha256 FROM bookmanager_book_covers WHERE book_id = :book_id"
+        ), {"book_id": book["id"]}).scalar_one() == sha256(source).hexdigest()
+
+    def fail_cleanup(storage, cover_id, mime_type):
+        raise OSError("simulated cleanup interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BookCoverStorage, "delete_generation", fail_cleanup)
+        assert client.delete(cover_path).status_code == 204
+        assert client.get(path).json()["cover"] is None
+        assert client.get(record_path).json() == reading
+        assert client.get(f"{cover_path}/large").status_code == 404
+    with Session(migrated_engine) as db:
+        service = BookCoverService(db)
+        with db.begin():
+            pending = service.pending_cleanup_ids(limit=10)
+        assert len(pending) == 1
+        assert service.try_cleanup(pending[0]) is True
+    assert not list((root / "original").iterdir())
+
+
+def test_book_cover_rejects_tampered_display_path(client, migrated_engine, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "BOOKMANAGER_COVER_ROOT", tmp_path / "covers")
+    book = client.post(f"{BASE}/books", json={"title": "경로 검사"}).json()
+    cover_path = f"{BASE}/books/{book['id']}/cover"
+    response = client.put(cover_path, files={"file": ("cover.png", _cover_png(), "image/png")})
+    assert response.status_code == 200
+    sentinel = tmp_path / "escape.jpg"
+    sentinel.write_bytes(b"test-only external file")
+    with migrated_engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE bookmanager_book_covers SET large_path = '../escape.jpg' WHERE book_id = :book_id"
+        ), {"book_id": book["id"]})
+    failed = client.get(f"{cover_path}/large")
+    assert failed.status_code == 503
+    assert b"test-only external file" not in failed.content
+    assert client.delete(cover_path).status_code == 204
+    assert sentinel.read_bytes() == b"test-only external file"
+
+
+def test_cover_version_guards_replacement_reads_and_delete(client, monkeypatch, tmp_path):
+    root = tmp_path / "covers"
+    monkeypatch.setattr(settings, "BOOKMANAGER_COVER_ROOT", root)
+    book = client.post(f"{BASE}/books", json={"title": "표지 버전"}).json()
+    path = f"{BASE}/books/{book['id']}"
+    cover = f"{path}/cover"
+
+    def upload(color, expected):
+        return client.put(cover, params={"expected_cover_id": expected}, files={
+            "file": ("cover.png", _cover_png(color), "image/png"),
+        })
+
+    original = upload("blue", "none")
+    assert original.status_code == 200
+    original_id = original.json()["cover_id"]
+    assert original.json()["original_sha256"] == sha256(_cover_png("blue")).hexdigest()
+    first_read = client.get(f"{cover}/thumbnail", params={"expected_cover_id": original_id})
+    assert first_read.status_code == 200
+    assert first_read.headers["X-Book-Cover-Id"] == original_id
+
+    replaced = upload("green", original_id)
+    assert replaced.status_code == 200
+    replacement_id = replaced.json()["cover_id"]
+    assert replacement_id != original_id
+    for result in (
+        client.get(f"{cover}/large", params={"expected_cover_id": original_id}),
+        client.delete(cover, params={"expected_cover_id": original_id}),
+        upload("red", original_id),
+    ):
+        assert result.status_code == 409
+        assert result.json()["detail"]["code"] == "BOOKMANAGER_COVER_CHANGED"
+        assert result.json()["detail"]["current_cover_id"] == replacement_id
+    assert upload("green", original_id).json()["cover_id"] == replacement_id
+    assert client.get(path).json()["cover"] == replaced.json()
+    assert len(list((root / "original").iterdir())) == 1
+    assert client.get(f"{cover}/large").headers["X-Book-Cover-Id"] == replacement_id
+
+    assert client.delete(cover, params={"expected_cover_id": replacement_id}).status_code == 204
+    already_gone = client.delete(cover, params={"expected_cover_id": replacement_id})
+    assert already_gone.status_code == 404
+    assert already_gone.json()["detail"]["code"] == "BOOKMANAGER_COVER_NOT_FOUND"
 
 
 def test_concurrent_deactivation_preserves_one_active_profile(migrated_engine):

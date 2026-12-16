@@ -63,7 +63,8 @@ base
   -> 20261213_0021 (KBL 60-, 30-, and 15-minute reminder types)
   -> 20261214_0022 (BookManager catalog)
   -> 20261215_0023 (BookManager ISBN, tags, and reading records)
-  -> 20261215_0024 (BookManager classification catalogs, head)
+  -> 20261215_0024 (BookManager classification catalogs)
+  -> 20261216_0025 (BookManager covers and storage cleanup, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -119,6 +120,41 @@ backend before resuming writes; older backend code would bypass catalog linking.
 The migration rejects offline SQL generation because the backfill inspects rows.
 It does not provide an automatic downgrade that would lose catalog state; use
 roll-forward or a reviewed restore.
+
+`20261216_0025` adds `bookmanager_book_covers` and
+`bookmanager_book_cover_cleanup` without a backfill. The metadata table holds
+one cover per book with a RESTRICT FK. The cleanup table has no book FK so
+pending deletes remain recoverable after book deletion. Downgrade refuses
+while either table holds data. Apply before starting the updated API.
+
+Native local runs default to `./BookManagerData/covers`.
+The NAS backend binds `/volume1/Server/BookManager/covers` into the container
+at `/data/BookManager/covers`, set by `BOOKMANAGER_COVER_ROOT`. The host
+folder must exist and be writable by the backend container before deployment.
+The development Compose setup uses `BOOKMANAGER_COVER_HOST_PATH` with the
+local directory as its default. Workers do not receive the cover mount.
+This is private storage, with no static file serving.
+
+Original bytes go to `original/`. Re-encoded JPEGs with EXIF orientation
+applied and other metadata removed go to `thumb/` and `large/`. A reservation
+is committed before publishing a new generation. Its deletion and the
+new metadata are committed together; a failed or uncertain commit does not
+cause blind removal of a potentially live cover. Old files are unlinked only
+after the database commits their detachment; failed unlink attempts keep a
+durable cleanup task. After verifying the database and mount, operators can
+inspect or retry ready tasks using the same runtime configuration:
+
+```text
+python -m scripts.cleanup_bookmanager_covers --limit 100
+python -m scripts.cleanup_bookmanager_covers --limit 100 --execute
+```
+
+Unfinished publication reservations become eligible after 15 minutes.
+Normal requests clean their temporary directories. A process crash can leave
+private `.staging/` directories; inspect and remove abandoned staging data
+only when there are no active cover writes. Include the cover volume with
+database backups. For consistent restore, quiesce cover writes and keep the
+database and volume at the same recovery point.
 
 ## Operator CLI
 

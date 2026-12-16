@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     KBL_AUTOMATION_HORIZON_DAYS: int = Field(default=7, ge=2, le=14)
 
     PHOTO_PLATFORM_ROOT: str = "./PhotoPlatform"
+    BOOKMANAGER_COVER_ROOT: Path = Path("./BookManagerData/covers")
     INCOMING_DIR: str | None = None
     ORIGINAL_DIR: str | None = None
     MOBILE_ORIGINAL_DIR: str | None = None

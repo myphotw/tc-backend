@@ -41,6 +41,12 @@ services:
 
   backend:
     <<: *app-base
+    environment:
+      <<: *app-environment
+      BOOKMANAGER_COVER_ROOT: /data/BookManager/covers
+    volumes:
+      - "${PHOTO_PLATFORM_HOST_PATH:-./PhotoPlatform}:/data/PhotoPlatform"
+      - "${BOOKMANAGER_COVER_HOST_PATH:-./BookManagerData/covers}:/data/BookManager/covers"
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "${BACKEND_PORT:-8000}:8000"

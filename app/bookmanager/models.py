@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from sqlalchemy import (
     CheckConstraint, Column, Date, DateTime, ForeignKey, Identity, Index,
-    Boolean, Integer, String, Text, UniqueConstraint, false, func, true,
+    Boolean, Integer, String, Text, UniqueConstraint, Uuid, false, func, true,
 )
 from sqlalchemy.orm import relationship
 
@@ -124,6 +124,7 @@ class Book(Base):
     country = relationship(OriginalCountry)
     kdc = relationship(KdcClassification)
     tag_rows = relationship("BookTag", cascade="all, delete-orphan", passive_deletes=True)
+    cover = relationship("BookCover", uselist=False, passive_deletes="all")
 
     @property
     def tags(self) -> list[str]:
@@ -148,6 +149,54 @@ class Book(Base):
     @property
     def series_name(self) -> str | None:
         return self.series.name if self.series is not None else None
+
+
+class BookCover(Base):
+    __tablename__ = "bookmanager_book_covers"
+    __table_args__ = (
+        UniqueConstraint("book_id", name="uq_bookmanager_book_covers_book"),
+        {"info": migration_managed_schema_info()},
+    )
+
+    cover_id = Column(Uuid, primary_key=True)
+    book_id = Column(
+        Integer,
+        ForeignKey("bookmanager_books.id", name="fk_bookmanager_book_covers_book", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    original_sha256 = Column(String(64), nullable=False)
+    original_path = Column(String(100), nullable=False)
+    original_mime_type = Column(String(20), nullable=False)
+    original_size_bytes = Column(Integer, nullable=False)
+    original_width = Column(Integer, nullable=False)
+    original_height = Column(Integer, nullable=False)
+    thumbnail_path = Column(String(100), nullable=False)
+    thumbnail_mime_type = Column(String(20), nullable=False)
+    thumbnail_size_bytes = Column(Integer, nullable=False)
+    thumbnail_width = Column(Integer, nullable=False)
+    thumbnail_height = Column(Integer, nullable=False)
+    large_path = Column(String(100), nullable=False)
+    large_mime_type = Column(String(20), nullable=False)
+    large_size_bytes = Column(Integer, nullable=False)
+    large_width = Column(Integer, nullable=False)
+    large_height = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
+    )
+
+
+class BookCoverCleanup(Base):
+    __tablename__ = "bookmanager_book_cover_cleanup"
+    __table_args__ = (
+        Index("ix_bookmanager_book_cover_cleanup_available_at", "available_at"),
+        {"info": migration_managed_schema_info()},
+    )
+
+    # No book FK: deletion must leave a durable task after the book disappears.
+    cover_id = Column(Uuid, primary_key=True)
+    original_mime_type = Column(String(20), nullable=False)
+    available_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class BookTag(Base):

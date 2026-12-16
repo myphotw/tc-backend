@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, timezone
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import (
     AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StrictBool,
@@ -179,6 +180,27 @@ class BookOwnershipUpdate(WriteRequest):
     is_owned: StrictBool
 
 
+class BookCoverResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    cover_id: UUID
+    original_sha256: str
+    original_mime_type: str
+    original_size_bytes: int
+    original_width: int
+    original_height: int
+    thumbnail_mime_type: str
+    thumbnail_size_bytes: int
+    thumbnail_width: int
+    thumbnail_height: int
+    large_mime_type: str
+    large_size_bytes: int
+    large_width: int
+    large_height: int
+    created_at: UtcTimestamp
+    updated_at: UtcTimestamp
+
+
 class BookResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -207,6 +229,7 @@ class BookResponse(BaseModel):
     unowned_at: UtcTimestamp | None
     registered_at: UtcTimestamp
     updated_at: UtcTimestamp
+    cover: BookCoverResponse | None = None
 
 
 class BookIsbnCheckResponse(BaseModel):
