@@ -64,27 +64,44 @@ def _public_url(value: object) -> str | None:
     return url
 
 
-def _map_response(payload: dict, query: CatalogSearchQuery) -> CatalogSearchResponse:
+def _response_error(trace: NlkEncodingTrace | None, reason: str) -> NlkIsbnError:
+    error = NlkIsbnError("response")
+    if trace is not None:
+        trace.record_failure(error, phase="catalog_validation", reason=reason)
+    return error
+
+
+def _map_response(
+    payload: dict, query: CatalogSearchQuery, *, trace: NlkEncodingTrace | None = None,
+) -> CatalogSearchResponse:
     total = payload.get("TOTAL_COUNT")
     raw_total = total.strip() if isinstance(total, str) else ""
     if type(total) is int:
         total_count = total
     elif len(raw_total) <= 12 and raw_total.isascii() and raw_total.isdigit():
         total_count = int(raw_total)
+    elif "TOTAL_COUNT" not in payload:
+        raise _response_error(trace, "total_count_missing")
+    elif isinstance(total, str):
+        raise _response_error(trace, "total_count_invalid_format")
     else:
-        raise NlkIsbnError("response")
+        raise _response_error(trace, "total_count_invalid_type")
 
     rows = payload.get("docs")
     if rows is None and total_count == 0:
         rows = []
-    if (
-        total_count < 0
-        or not isinstance(rows, list)
-        or len(rows) > min(query.page_size, total_count)
-        or any(not isinstance(row, dict) for row in rows)
-        or (not rows and (query.page - 1) * query.page_size < total_count)
-    ):
-        raise NlkIsbnError("response")
+    if total_count < 0:
+        raise _response_error(trace, "total_count_negative")
+    if not isinstance(rows, list):
+        reason = "docs_missing" if "docs" not in payload else "docs_not_array"
+        raise _response_error(trace, reason)
+    if len(rows) > min(query.page_size, total_count):
+        reason = "docs_count_exceeds_page_size" if len(rows) > query.page_size else "docs_count_exceeds_total"
+        raise _response_error(trace, reason)
+    if any(not isinstance(row, dict) for row in rows):
+        raise _response_error(trace, "docs_item_not_object")
+    if not rows and (query.page - 1) * query.page_size < total_count:
+        raise _response_error(trace, "docs_empty_for_in_range_page")
 
     return CatalogSearchResponse(
         page=query.page,
@@ -128,10 +145,7 @@ class BookCatalogService:
         )
         try:
             payload = NlkIsbnClient().search(api_key, params, encoding_trace=trace)
-            result = _map_response(payload, query)
-            if trace is not None:
-                trace.record_mapped((item.title, item.author, item.publisher) for item in result.items)
-            return result
+            return _map_response(payload, query, trace=trace)
         except NlkIsbnError as exc:
             status, code, message = _ERRORS[exc.args[0]]
             raise HTTPException(status, detail={"code": code, "message": message}) from None
