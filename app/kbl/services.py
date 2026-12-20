@@ -17,9 +17,11 @@ class KblSyncService:
         self.db = db
         self.client = client
         self.repo = KblRepository(db)
+        self.game_updates = []
         self.clock = clock if clock is not None else lambda: datetime.now(timezone.utc)
 
     def sync(self):
+        self.game_updates.clear()
         now = self.clock()
         run = KblSyncRun(status="RUNNING", started_at=now, areas={})
         self.db.add(run)
@@ -70,9 +72,10 @@ class KblSyncService:
     def _stage(self, run, name, model, fetch, mapper):
         try:
             rows = [mapper(row) for row in fetch()]
-            self.repo.upsert(model, rows, fetched_at=self.clock())
+            updates = self.repo.upsert(model, rows, fetched_at=self.clock())
             self._record(run, name, "SUCCESS", count=len(rows))
             self.db.commit()
+            self.game_updates.extend(updates)
             return rows
         except (KblProviderError, KblMappingError, SQLAlchemyError) as exc:
             self.db.rollback()

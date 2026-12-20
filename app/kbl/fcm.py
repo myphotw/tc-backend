@@ -260,6 +260,7 @@ def send_to_installations(
     data: Mapping[str, str] | None = None,
     *,
     android_ttl_seconds: int | None = None,
+    android_priority: str | None = None,
 ) -> FcmMulticastResult:
     """Send to unique Android FIDs; failures use zero-based first input indices."""
     if not isinstance(installation_ids, Sequence) or isinstance(installation_ids, (str, bytes, bytearray)):
@@ -291,7 +292,12 @@ def send_to_installations(
         batch = targets[offset:offset + _MAX_MULTICAST_TARGETS]
         try:
             notification = messaging.Notification(title=title, body=body) if title or body else None
-            options = {} if android_ttl_seconds is None else {"android": messaging.AndroidConfig(ttl=android_ttl_seconds)}
+            android = {}
+            if android_ttl_seconds is not None:
+                android["ttl"] = android_ttl_seconds
+            if android_priority is not None:
+                android["priority"] = android_priority
+            options = {"android": messaging.AndroidConfig(**android)} if android else {}
             message = messaging.MulticastMessage(
                 fids=[fid for fid, _ in batch], notification=notification, data=payload, **options,
             )

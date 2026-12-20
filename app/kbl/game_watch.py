@@ -59,6 +59,7 @@ def persist_observations(
     now: datetime, max_gap: timedelta, event_ttl: timedelta, reminders_enabled: bool = False,
     tracked_games: frozenset[str] = frozenset(),
     present_elsewhere: frozenset[str] = frozenset(),
+    updates: list | None = None,
 ) -> int:
     """Persist a validated poll in the caller's transaction and shared writer lock."""
     today = now.astimezone(KST).date()
@@ -77,7 +78,9 @@ def persist_observations(
         ))
     }
     if rows:
-        KblRepository(db).upsert(KblGame, rows, fetched_at=now)
+        changes = KblRepository(db).upsert(KblGame, rows, fetched_at=now)
+        if updates is not None:
+            updates.extend(changes)
     event_count = 0
     for row in rows:
         gmkey = row["gmkey"]
@@ -165,6 +168,7 @@ def poll_games(
     db: Session, client: KblClient, *, max_gap: timedelta, event_ttl: timedelta,
     clock=lambda: datetime.now(timezone.utc),
     reminders_enabled: bool = False,
+    updates: list | None = None,
 ) -> dict:
     today = clock().astimezone(KST).date()
     season = active_regular_season([map_season(row) for row in client.seasons()], today)
@@ -174,10 +178,13 @@ def poll_games(
     now = clock()
     if now.astimezone(KST).date() != today:
         return {"status": "DATE_ROLLOVER", "observed": 0, "queued": 0}
+    changes = []
     with db.begin():
         queued = persist_observations(
             db, glkey=glkey, rows=rows, starts_on=starts_on, ends_on=ends_on,
             now=now, max_gap=max_gap, event_ttl=event_ttl,
-            reminders_enabled=reminders_enabled,
+            reminders_enabled=reminders_enabled, updates=changes,
         )
+    if updates is not None:
+        updates.extend(changes)
     return {"status": "OK", "observed": len(rows), "queued": queued}

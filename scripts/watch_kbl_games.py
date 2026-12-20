@@ -1,4 +1,4 @@
-"""One KBL observation poll. Writes committed outbox events but does not send."""
+"""One KBL observation poll. Queues visible events and publishes silent updates after commit."""
 
 import argparse
 from datetime import timedelta
@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.common.config import settings
 from app.kbl.clients import KblClient, KblProviderError
+from app.kbl.game_updates import publish_updates
 from app.kbl.game_watch import poll_games
 from app.kbl.mapping import KblMappingError
 from app.kbl.sync_lock import try_kbl_sync_lock, try_legacy_kbl_job_lock
@@ -30,11 +31,14 @@ def main(argv=None) -> int:
             if not try_kbl_sync_lock(connection):
                 print("KBL_SYNC_ALREADY_RUNNING")
                 return 0
+            updates = []
             result = poll_games(
                 db, client, max_gap=timedelta(seconds=settings.KBL_GAME_MAX_OBSERVATION_GAP_SECONDS),
                 event_ttl=timedelta(seconds=settings.KBL_PUSH_EVENT_TTL_SECONDS),
-                reminders_enabled=settings.KBL_GAME_REMINDERS_ENABLED,
+                reminders_enabled=settings.KBL_GAME_REMINDERS_ENABLED, updates=updates,
             )
+        if settings.KBL_PUSH_DISPATCH_ENABLED:
+            publish_updates(SessionLocal, updates)
         print(json.dumps(result))
         return 0
     except KblProviderError as exc:

@@ -8,6 +8,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.kbl.game_updates import FIELDS, changed_payload, previous_states
 from app.kbl.mapping import KblMappingError
 from app.kbl.models import (
     KBL_INSTALLATION_ID_UNIQUE, KblDeviceInstallation, KblGame, KblSeason, KblStanding, KblSyncRun, KblTeam,
@@ -36,10 +37,12 @@ class KblRepository:
             raise KblMappingError("duplicate identifiers in provider response")
         dialect = self.db.get_bind().dialect.name
         insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[dialect]
+        updates = []
         # Season-size inserts remain below driver parameter limits.
         for start in range(0, len(rows), 100):
             values = [dict(row, fetched_at=fetched_at) for row in rows[start:start + 100]]
             if model is KblGame:
+                previous = previous_states(self.db, values)
                 for row in values:
                     row["updated_at"] = fetched_at
             statement = insert(table).values(values)
@@ -47,13 +50,26 @@ class KblRepository:
             if model is KblGame:
                 changes["updated_at"] = case(
                     (or_(*(table.c[key].is_distinct_from(statement.excluded[key])
-                           for key in ("raw", "phase", "is_first_team"))), statement.excluded.updated_at),
+                           for key in ("raw", "phase", "is_first_team", *FIELDS))), statement.excluded.updated_at),
                     else_=table.c.updated_at,
                 )
-            self.db.execute(statement.on_conflict_do_update(
+            write = statement.on_conflict_do_update(
                 index_elements=keys, set_=changes,
                 where=table.c.fetched_at < statement.excluded.fetched_at if only_if_newer else None,
-            ))
+            )
+            if model is not KblGame:
+                self.db.execute(write)
+                continue
+            # RETURNING excludes stale schedule rows skipped by only_if_newer.
+            written = self.db.execute(write.returning(table.c.glkey, table.c.gmkey, table.c.updated_at))
+            revisions = {(season, game): revision for season, game, revision in written}
+            for row in values:
+                key = (row["glkey"], row["gmkey"])
+                if key in revisions:
+                    payload = changed_payload(previous.get(key), row, revisions[key])
+                    if payload is not None:
+                        updates.append(payload)
+        return updates
 
     def seasons(self):
         return self.db.scalars(select(KblSeason).order_by(KblSeason.starts_on.desc(), KblSeason.glkey)).all()

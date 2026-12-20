@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.kbl.automation_schedule import fetch_schedule, next_outbox_at, overlay_schedule, plan_watch, read_games
 from app.kbl.clients import KblClient, KblProviderError
+from app.kbl.game_updates import publish_updates
 from app.kbl.game_watch import map_observation_rows, persist_observations
 from app.kbl.mapping import KblMappingError
 from app.kbl.models import KblGame, KblSeason
@@ -155,6 +156,8 @@ class Automation:
         self.fatal = Event()
         self.watch_wake = Event()
         self.push_wake = Event()
+        self.update_lock = Lock()
+        self.pending_updates = {}
         self.beats = {}
         self.failed_loops = set()
         self.beat_lock = Lock()
@@ -269,11 +272,25 @@ class Automation:
         with self.beat_lock:
             return self.provider_resume_at if self.provider_resume_at and now < self.provider_resume_at else None
 
+    def queue_updates(self, updates):
+        # Keep network I/O off the collectors and outside the shared writer lock.
+        # If the dispatcher is busy, only the latest scoreboard per game matters.
+        if self.compare or not self.config.KBL_PUSH_DISPATCH_ENABLED or not updates:
+            return
+        with self.update_lock:
+            for data in updates:
+                key = data["game_id"]
+                previous = self.pending_updates.get(key)
+                if previous is None or datetime.fromisoformat(data["updated_at"]) > datetime.fromisoformat(previous["updated_at"]):
+                    self.pending_updates[key] = data
+        self.push_wake.set()
+
     def schedule_step(self, client, now, games):
         snapshot = fetch_schedule(
             client, now, self.config.KBL_AUTOMATION_HORIZON_DAYS, games, before_request=self.owner.verify,
         )
         if not self.compare:
+            updates = []
             with self.engine.begin() as lock, self.sessions.begin() as db:
                 if not try_kbl_sync_lock(lock):
                     raise AutomationBusy()
@@ -282,8 +299,9 @@ class Automation:
                 if snapshot.seasons:
                     repo.upsert(KblSeason, list(snapshot.seasons), fetched_at=now, only_if_newer=True)
                 if snapshot.games:
-                    repo.upsert(KblGame, list(snapshot.games), fetched_at=now, only_if_newer=True)
+                    updates = repo.upsert(KblGame, list(snapshot.games), fetched_at=now, only_if_newer=True)
             self.watch_wake.set()
+            self.queue_updates(updates)
         return snapshot
 
     def schedule_loop(self):
@@ -360,6 +378,7 @@ class Automation:
 
     def watch_step(self, client, plan, now):
         scopes = plan.scopes
+        updates = []
         with self.engine.begin() as lock:
             if not try_kbl_sync_lock(lock):
                 return None
@@ -391,8 +410,9 @@ class Automation:
                         event_ttl=timedelta(seconds=self.config.KBL_PUSH_EVENT_TTL_SECONDS),
                         reminders_enabled=self.config.KBL_GAME_REMINDERS_ENABLED,
                         tracked_games=frozenset(gmkey for glkey, gmkey in known if glkey == key),
-                        present_elsewhere=frozenset(elsewhere),
+                        present_elsewhere=frozenset(elsewhere), updates=updates,
                     )
+        self.queue_updates(updates)
         return queued
 
     def watch_loop(self):
@@ -454,6 +474,11 @@ class Automation:
                         log("PUSH_DISPATCH_ACTIVE")
                         self.result("outbox")
                         continue
+                if not self.stop.is_set():
+                    with self.update_lock:
+                        batch = list(self.pending_updates.values())
+                        self.pending_updates.clear()
+                    publish_updates(self.sessions, batch, before_send=self.owner.verify)
                 self.result("outbox")
             except SQLAlchemyError as exc:
                 due = None

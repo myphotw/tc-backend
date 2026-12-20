@@ -6,7 +6,9 @@ import sys
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.common.config import settings
 from app.common.database import SessionLocal, engine
+from app.kbl.game_updates import publish_updates
 from app.kbl.clients import KblClient
 from app.kbl.services import KblSyncService
 from app.kbl.sync_lock import try_kbl_sync_lock
@@ -22,9 +24,13 @@ def main(argv=None):
             if not try_kbl_sync_lock(lock):
                 print("KBL_SYNC_ALREADY_RUNNING", file=sys.stderr)
                 return 1
-            run = KblSyncService(db, client).sync()
+            sync = KblSyncService(db, client)
+            run = sync.sync()
             print(json.dumps({"id": run.id, "glkey": run.glkey, "status": run.status, "areas": run.areas}))
-            return 0 if run.status == "SUCCESS" else 1
+            result = 0 if run.status == "SUCCESS" else 1
+        if settings.KBL_PUSH_DISPATCH_ENABLED:
+            publish_updates(SessionLocal, sync.game_updates)
+        return result
     except SQLAlchemyError:
         print("KBL_SYNC_DATABASE_ERROR: verify migration and database access", file=sys.stderr)
         return 1

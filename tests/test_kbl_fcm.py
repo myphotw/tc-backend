@@ -309,6 +309,21 @@ def test_multicast_keeps_input_order_and_first_index_and_redacts_errors(sdk, con
         assert value not in caplog.text
 
 
+def test_scoreboard_uses_normal_priority_and_no_notification(sdk, configured_key):
+    firebase_admin, _, messaging = sdk
+    firebase_admin.get_app.return_value = SimpleNamespace(project_id="kblnoty")
+    messaging.AndroidConfig = Mock()
+    messaging.send_each_for_multicast.return_value = _responses(None)
+    data = {"type": "kbl_game_update", "home_score": "0"}
+    result = fcm.send_to_installations([_fid(1)], data=data, android_priority="normal", android_ttl_seconds=180)
+    assert result.success_count == 1
+    messaging.Notification.assert_not_called()
+    messaging.AndroidConfig.assert_called_once_with(priority="normal", ttl=180)
+    messaging.MulticastMessage.assert_called_once_with(
+        fids=[_fid(1)], notification=None, data=data, android=messaging.AndroidConfig.return_value,
+    )
+
+
 def test_multicast_chunk_exception_does_not_skip_next_chunk(sdk, configured_key, caplog):
     firebase_admin, _, messaging = sdk
     firebase_admin.get_app.return_value = SimpleNamespace(project_id="kblnoty")
@@ -377,6 +392,7 @@ def test_nas_compose_exposes_fcm_key_only_to_backend_and_kbl_automation():
     assert {name for name, service in services.items() if credential_variable in service["environment"]} == fcm_services
     assert backend["environment"] == {
         **common_environment,
+        "BOOKMANAGER_COVER_ROOT": "/data/BookManager/covers",
         credential_variable: credential_path,
     }
     assert automation["environment"][credential_variable] == credential_path
@@ -387,7 +403,17 @@ def test_nas_compose_exposes_fcm_key_only_to_backend_and_kbl_automation():
         "read_only": True,
         "bind": {"create_host_path": False},
     }
-    assert backend["volumes"] == [*common_volumes, credential_mount]
+    bookmanager_cover_mount = {
+        "type": "bind",
+        "source": "/volume1/Server/BookManager/covers",
+        "target": "/data/BookManager/covers",
+        "bind": {"create_host_path": False},
+    }
+    assert backend["volumes"] == [
+        *common_volumes,
+        bookmanager_cover_mount,
+        credential_mount,
+    ]
     assert automation["volumes"] == [credential_mount]
     assert common_volumes == [
         "${PHOTO_PLATFORM_HOST_PATH}:/data/PhotoPlatform",
