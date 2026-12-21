@@ -18,6 +18,7 @@ from app.common.schema_sync import bootstrap_metadata_projection, is_migration_m
 from app.kbl.clients import KblClient, KblProviderError
 from app.kbl.mapping import KblMappingError, active_regular_season, map_game, map_season, map_standing, map_team
 from app.kbl.models import KblGame, KblSeason, KblStanding, KblSyncRun, KblTeam
+from app.kbl.repositories import KblRepository
 from app.kbl.routers import router
 from app.kbl.services import KblSyncService
 from tests.test_backend_auth import request_app
@@ -195,6 +196,20 @@ def test_no_fresh_active_season_never_requests_unscoped_standings(sqlite_engine,
         assert run.glkey is None and run.areas["standings"]["status"] == "SKIPPED"
         provider.games.assert_not_called()
         provider.standings.assert_not_called()
+
+
+def test_full_sync_with_missing_standings_team_keeps_entire_previous_rank_snapshot(sqlite_engine, provider):
+    with Session(sqlite_engine) as db:
+        assert KblSyncService(db, provider, clock=lambda: NOW).sync().status == "SUCCESS"
+        before = [(row.team_code, row.rank, row.win, row.raw, row.fetched_at)
+                  for row in KblRepository(db).standings("REG-1")]
+        provider.standings.return_value = [standing("06", rank=1, win=9)]
+        run = KblSyncService(db, provider, clock=lambda: NOW + timedelta(minutes=1)).sync()
+        assert run.areas["standings"] == {"status": "FAILED", "error": "STANDINGS_TEAM_SET_MISMATCH"}
+        assert run.areas["games"]["status"] == "SUCCESS"
+        after = [(row.team_code, row.rank, row.win, row.raw, row.fetched_at)
+                 for row in KblRepository(db).standings("REG-1")]
+        assert after == before
 
 
 def test_admin_query_api_filters_classification_dates_and_sync_status(sqlite_engine, provider, monkeypatch):

@@ -225,7 +225,9 @@ def test_comparison_can_read_provider_but_never_opens_writer_or_dispatches():
     service.watch_loop()
     service.stop.clear()
     service.outbox_loop()
-    assert service.stop.wait.call_count == 2
+    service.stop.clear()
+    service.standings_loop()
+    assert service.stop.wait.call_count == 3
     client_factory.assert_not_called()
     dispatch.assert_not_called()
     sessions.assert_not_called()
@@ -314,7 +316,7 @@ def test_sigterm_handler_stops_all_loops_and_marks_heartbeat_not_ready(monkeypat
 
     monkeypatch.setattr(automation_runtime.signal, "signal", register)
     owner.verify.side_effect = stop_from_supervisor
-    for name in ("schedule", "watch", "outbox"):
+    for name in ("schedule", "watch", "outbox", "standings"):
         monkeypatch.setattr(service, f"{name}_loop", service.stop.wait)
     assert service.run() == 0
     assert service.stop.is_set()

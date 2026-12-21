@@ -1031,7 +1031,28 @@ Android 앱에 공용 관리자 토큰을 배포하지 않는다. 수집 절차�
 | `GET /api/kbl/teams` | 구단 배열: `team_code`, `team_code_d`, `name`, `full_name`, `fetched_at`. 코드는 JSON 문자열이다. |
 | `GET /api/kbl/games` | 경기 배열. `glkey`, `from_date`, `to_date`(포함, ISO 날짜), `limit`(기본 200, 최대 500), `offset`(기본 0) 지원. 기본은 검증된 1군 정규시즌만 반환한다. `include_non_regular=true`로 별도 저장된 비정규·미확인 경기 조회. 역전된 날짜 범위는 `422`. |
 | `GET /api/kbl/standings` | 순위 배열. 선택적 `glkey` 필터; 미지정 시 가장 최근 저장한 순위의 시즌을 조회한다. 공동 순위 원본 보존, `games_played`·`win_rate` 계산 제공. `last_record`는 정수 배열, 기존 문자열 또는 `null`. |
+| `POST /api/kbl/standings/refresh` | 요청 본문 없음. 앱 기기 쓰기 토큰 전용. 현재 정규시즌 공식 순위를 수집·저장하고 GET과 같은 순위 배열 반환. |
 | `GET /api/kbl/sync-status` | `latest_run`과 `last_success` 객체(이력 없으면 `null`). 실행 ID, 선택 시즌, 시작·종료 시각, 전체·영역별 상태/건수/오류를 반환한다. |
+
+순위 갱신 POST는 `Authorization: Bearer <KBL_APP_DEVICE_TOKEN>`으로 인증한다.
+조회 토큰 및 공용 관리자 토큰은 허용하지 않으며, Backend 프로세스의
+`KBL_AUTOMATION_MODE=active`가 필요하다(compare이면 쓰기 거부).
+사용자 입력 시즌이나 과거 시즌을 받지 않는다. DB에 24시간 이내 갱신된
+유일한 현재 정규시즌 메타데이터가 있어야 한다. GET은 계속 DB 조회 전용이다.
+자동·수동 갱신은 공통 잠금 및 5분 간격 제한(실패 포함)을 사용한다.
+순위 전체 집합이 저장된 공식 1군 구단 마스터와 일치하지 않거나 기존 시즌
+순위·정규시즌 경기와 마스터가 불일치하면 부분 저장 없이 실패한다. 이 경우
+`502 KBL_STANDINGS_REFRESH_FAILED`의 `reason`은 `STANDINGS_TEAM_SET_MISMATCH`,
+`STANDINGS_DUPLICATE_TEAM`, `STANDINGS_ROSTER_UNAVAILABLE` 또는
+`STANDINGS_ROSTER_INCONSISTENT`로 구분한다.
+
+| HTTP | 오류 코드 |
+| --- | --- |
+| 401 | `UNAUTHORIZED` |
+| 409 | `KBL_STANDINGS_REFRESH_BUSY` |
+| 429 | `KBL_STANDINGS_REFRESH_COOLDOWN` (`Retry-After` 초 단위) |
+| 502 | `KBL_STANDINGS_REFRESH_FAILED` (공급자·응답 검증 오류) |
+| 503 | `KBL_ACTIVE_REGULAR_SEASON_UNAVAILABLE`, `KBL_STANDINGS_REFRESH_UNAVAILABLE`, `KBL_STANDINGS_REFRESH_DISABLED_IN_COMPARE_MODE` 또는 기존 인증 설정 오류 |
 
 경기의 식별자는 `(glkey, gmkey)`다. `game_date`는 ISO 날짜,
 `game_start`, `game_end`, `game_time`, `playing_quarter`는 공급자 문자열

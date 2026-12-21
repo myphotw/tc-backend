@@ -23,6 +23,10 @@ class KblInstallationIdConflict(ValueError):
     pass
 
 
+class KblStandingCoverageError(KblMappingError):
+    """The complete, current regular-season team set could not be confirmed."""
+
+
 class KblRepository:
     def __init__(self, db: Session):
         self.db = db
@@ -76,6 +80,37 @@ class KblRepository:
 
     def teams(self):
         return self.db.scalars(select(KblTeam).order_by(KblTeam.team_code)).all()
+
+    def upsert_standings_snapshot(self, glkey, rows, *, fetched_at):
+        """Validate the whole official rank response before writing any row."""
+        expected = set(self.db.scalars(select(KblTeam.team_code)))
+        if not expected:
+            raise KblStandingCoverageError("STANDINGS_ROSTER_UNAVAILABLE")
+
+        # The team master has no season membership or inactive flag. Do not
+        # infer removals from a partial provider response. Current-season
+        # standings and verified regular games must agree with the master.
+        known = set(self.db.scalars(select(KblStanding.team_code).where(KblStanding.glkey == glkey)))
+        for home, away in self.db.execute(select(
+            KblGame.home_team_code, KblGame.away_team_code,
+        ).where(
+            KblGame.glkey == glkey, KblGame.phase == "REGULAR", KblGame.is_first_team.is_(True),
+        ).distinct()):
+            known.update(code for code in (home, away) if code and code.strip())
+        if not known.issubset(expected):
+            raise KblStandingCoverageError("STANDINGS_ROSTER_INCONSISTENT")
+
+        if any(row["glkey"] != glkey for row in rows):
+            raise KblMappingError("standing season does not match selected season")
+        received = {row["team_code"] for row in rows}
+        if len(received) != len(rows):
+            raise KblStandingCoverageError("STANDINGS_DUPLICATE_TEAM")
+        if received != expected:
+            raise KblStandingCoverageError("STANDINGS_TEAM_SET_MISMATCH")
+
+        # Keep explicit provider ranks (including ties) and original team codes.
+        # The caller commits or rolls back the entire snapshot together.
+        return self.upsert(KblStanding, rows, fetched_at=fetched_at)
 
     def _favorite_device_select(self, home_team_code, away_team_code):
         table = KblDeviceInstallation.__table__
@@ -185,8 +220,26 @@ class KblRepository:
         )).all()
 
     def sync_status(self):
-        latest = self.db.scalar(select(KblSyncRun).order_by(KblSyncRun.id.desc()).limit(1))
-        last_success = self.db.scalar(select(KblSyncRun).where(KblSyncRun.status == "SUCCESS").order_by(
+        # Preserve the full-sync status contract; scoped standings attempts have
+        # their own trigger marker and must not masquerade as full sync success.
+        full_runs = select(KblSyncRun).where(self.standings_refresh_trigger().is_(None))
+        latest = self.db.scalar(full_runs.order_by(KblSyncRun.id.desc()).limit(1))
+        last_success = self.db.scalar(full_runs.where(KblSyncRun.status == "SUCCESS").order_by(
             KblSyncRun.finished_at.desc(), KblSyncRun.id.desc(),
         ).limit(1))
         return latest, last_success
+
+    @staticmethod
+    def standings_refresh_trigger():
+        return KblSyncRun.areas["standings"]["trigger"].as_string()
+
+    def scheduled_standings_attempt(self, day):
+        return self.db.scalar(select(KblSyncRun.id).where(
+            self.standings_refresh_trigger() == "scheduled",
+            KblSyncRun.areas["standings"]["scheduled_date"].as_string() == day.isoformat(),
+        ).limit(1))
+
+    def latest_standings_attempt(self):
+        return self.db.scalar(select(KblSyncRun).where(
+            self.standings_refresh_trigger().in_(("scheduled", "manual")),
+        ).order_by(KblSyncRun.started_at.desc(), KblSyncRun.id.desc()).limit(1))

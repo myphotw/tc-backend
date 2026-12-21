@@ -1,4 +1,4 @@
-"""Three KBL loops supervised by one PostgreSQL session-lock owner."""
+"""KBL loops supervised by one PostgreSQL session-lock owner."""
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -20,6 +20,7 @@ from app.kbl.models import KblGame, KblSeason
 from app.kbl.push_outbox import dispatch_next
 from app.kbl.repositories import KblRepository
 from app.kbl.services import KST
+from app.kbl.standings_refresh import StandingsOwnershipLost, refresh_standings, scheduled_day
 from app.kbl.sync_lock import KBL_AUTOMATION_LOCK, KBL_COMPARISON_LOCK, try_kbl_sync_lock
 
 
@@ -188,11 +189,15 @@ class Automation:
             for name, method in (("schedule", self.schedule_loop), ("watch", self.watch_loop),
                                  ("outbox", self.outbox_loop))
         ]
+        # A standings-only failure must not make the existing game/FCM
+        # supervisor unhealthy or stop its three critical loops.
+        standings_thread = Thread(target=self._standings_worker, daemon=True, name="kbl-standings")
+        all_threads = [*threads, standings_thread]
         previous_handlers = {sig: signal.signal(sig, lambda *_: self.request_stop())
                              for sig in (signal.SIGTERM, signal.SIGINT)}
         failed = False
         try:
-            for worker in threads:
+            for worker in all_threads:
                 worker.start()
             log("AUTOMATION_RECOVERED", mode=self.config.KBL_AUTOMATION_MODE)
             while not self.stop.is_set():
@@ -214,10 +219,10 @@ class Automation:
         finally:
             self.request_stop()
             deadline = monotonic() + DRAIN_SECONDS
-            for worker in threads:
+            for worker in all_threads:
                 if worker.ident is not None:
                     worker.join(max(0, deadline - monotonic()))
-            if any(worker.is_alive() for worker in threads):
+            if any(worker.is_alive() for worker in all_threads):
                 failed = True
                 log("AUTOMATION_ERROR", reason="DRAIN_TIMEOUT")
             self.write_health(False)
@@ -370,6 +375,53 @@ class Automation:
                 or (snapshot and snapshot.partial)):
             return self.config.KBL_AUTOMATION_NEAR_REFRESH_SECONDS
         return self.config.KBL_AUTOMATION_IDLE_REFRESH_SECONDS
+
+    def standings_step(self, client, now):
+        if self.compare or scheduled_day(now) is None:
+            return None
+        return refresh_standings(
+            self.engine, client, trigger="scheduled", clock=self.clock,
+            before_request=self.owner.verify,
+        )
+
+    def _standings_worker(self):
+        while not self.stop.is_set():
+            try:
+                self.standings_loop()
+            except AutomationOwnershipLost:
+                self.owner.lost.set()
+                self.request_stop()
+                return
+            except Exception as exc:
+                report_error("standings", exc)
+                self.stop.wait(min(30, self.config.KBL_AUTOMATION_RECHECK_SECONDS))
+
+    def standings_loop(self):
+        # Independent from game detection, schedule collection and the outbox.
+        # The comparison worker does not open a writer or call standings.
+        handled_day = None
+        client = None if self.compare else self.client_factory()
+        try:
+            while not self.stop.is_set():
+                self.beat("standings")
+                now = self.clock()
+                day = scheduled_day(now)
+                if not self.compare and day is not None and day != handled_day:
+                    try:
+                        result = self.standings_step(client, now)
+                        if result is not None and result.status not in ("BUSY", "COOLDOWN", "NOT_DUE"):
+                            handled_day = day
+                            log("STANDINGS_REFRESH", outcome=result.status, scheduled_date=day,
+                                reason=result.reason, count=len(result.rows))
+                    except (SQLAlchemyError, StandingsOwnershipLost) as exc:
+                        # Retry the DB/lock check; the durable claim prevents
+                        # repeating a provider request already attempted today.
+                        report_error("standings", exc)
+                self.beat("standings")
+                self.stop.wait(min(30, self.config.KBL_AUTOMATION_RECHECK_SECONDS))
+        finally:
+            if client is not None:
+                client.close()
 
     def wait_seconds(self, at):
         return self.config.KBL_AUTOMATION_RECHECK_SECONDS if at is None else min(

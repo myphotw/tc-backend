@@ -14,6 +14,8 @@ from app.common.config import settings
 from app.common.database import get_db
 from app.common.security.auth import backend_bearer_scheme, require_backend_auth
 from app.kbl.repositories import KblInstallationIdConflict, KblRepository, UnknownKblFavoriteTeamCode
+from app.kbl.clients import KblClient
+from app.kbl.standings_refresh import StandingsOwnershipLost, refresh_standings
 from app.kbl.schemas import (
     DeviceInstallationRequest, DeviceInstallationResponse, GameResponse, SeasonResponse,
     StandingResponse, SyncStatusResponse, TeamResponse,
@@ -132,6 +134,32 @@ def list_games(
 @read_router.get("/standings", response_model=list[StandingResponse])
 def list_standings(db: Db, glkey: SeasonKey = None):
     return KblRepository(db).standings(glkey)
+
+
+@device_router.post("/standings/refresh", response_model=list[StandingResponse])
+def refresh_current_standings(db: Db):
+    if settings.KBL_AUTOMATION_MODE == "compare":
+        raise HTTPException(503, detail={"code": "KBL_STANDINGS_REFRESH_DISABLED_IN_COMPARE_MODE"})
+    client = KblClient()
+    try:
+        result = refresh_standings(db.get_bind(), client, trigger="manual")
+    except (SQLAlchemyError, StandingsOwnershipLost) as exc:
+        logger.warning("kbl_standings_refresh_failed exception_type=%s", type(exc).__name__)
+        raise HTTPException(503, detail={"code": "KBL_STANDINGS_REFRESH_UNAVAILABLE"}) from None
+    finally:
+        client.close()
+    if result.status == "BUSY":
+        raise HTTPException(409, detail={"code": "KBL_STANDINGS_REFRESH_BUSY"})
+    if result.status == "COOLDOWN":
+        raise HTTPException(429, detail={"code": "KBL_STANDINGS_REFRESH_COOLDOWN"},
+                            headers={"Retry-After": str(result.retry_after)})
+    if result.status != "SUCCESS":
+        if result.reason == "ACTIVE_REGULAR_SEASON_UNAVAILABLE":
+            raise HTTPException(503, detail={"code": "KBL_ACTIVE_REGULAR_SEASON_UNAVAILABLE"})
+        if result.reason == "DATABASE_WRITE_FAILED":
+            raise HTTPException(503, detail={"code": "KBL_STANDINGS_REFRESH_UNAVAILABLE"})
+        raise HTTPException(502, detail={"code": "KBL_STANDINGS_REFRESH_FAILED", "reason": result.reason})
+    return result.rows
 
 
 @admin_router.get("/sync-status", response_model=SyncStatusResponse)

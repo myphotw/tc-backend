@@ -7,6 +7,7 @@ from app.kbl.clients import KblClient, KblProviderError
 from app.kbl.mapping import KblMappingError, active_regular_season, map_game, map_season, map_standing, map_team
 from app.kbl.models import KblGame, KblSeason, KblStanding, KblSyncRun, KblTeam
 from app.kbl.repositories import KblRepository
+from app.kbl.sync_lock import try_kbl_standings_xact_lock
 
 
 KST = timezone(timedelta(hours=9), "KST")
@@ -71,8 +72,16 @@ class KblSyncService:
 
     def _stage(self, run, name, model, fetch, mapper):
         try:
+            # The legacy full sync must not race a dedicated standings refresh.
+            # Do not change the locks or behavior of any other collection stage.
+            if model is KblStanding and self.db.get_bind().dialect.name == "postgresql":
+                if not try_kbl_standings_xact_lock(self.db.connection()):
+                    raise KblMappingError("STANDINGS_REFRESH_BUSY")
             rows = [mapper(row) for row in fetch()]
-            updates = self.repo.upsert(model, rows, fetched_at=self.clock())
+            if model is KblStanding:
+                updates = self.repo.upsert_standings_snapshot(run.glkey, rows, fetched_at=self.clock())
+            else:
+                updates = self.repo.upsert(model, rows, fetched_at=self.clock())
             self._record(run, name, "SUCCESS", count=len(rows))
             self.db.commit()
             self.game_updates.extend(updates)
