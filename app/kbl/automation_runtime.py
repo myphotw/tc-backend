@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+from random import uniform
 import signal
 from threading import Event, Lock, Thread
 from time import monotonic, time
@@ -41,7 +42,9 @@ class AutomationOwnershipLost(RuntimeError):
 
 
 class AutomationBusy(RuntimeError):
-    pass
+    def __init__(self, snapshot=None):
+        super().__init__()
+        self.snapshot = snapshot
 
 
 class IncompatibleSchema(RuntimeError):
@@ -290,27 +293,31 @@ class Automation:
                     self.pending_updates[key] = data
         self.push_wake.set()
 
-    def schedule_step(self, client, now, games):
-        snapshot = fetch_schedule(
-            client, now, self.config.KBL_AUTOMATION_HORIZON_DAYS, games, before_request=self.owner.verify,
-        )
+    def schedule_step(self, client, now, games, *, snapshot=None):
+        if snapshot is None:
+            snapshot = fetch_schedule(
+                client, now, self.config.KBL_AUTOMATION_HORIZON_DAYS, games, before_request=self.owner.verify,
+            )
+        else:
+            snapshot = snapshot.with_known_games(games)
         if not self.compare:
             updates = []
             with self.engine.begin() as lock, self.sessions.begin() as db:
                 if not try_kbl_sync_lock(lock):
-                    raise AutomationBusy()
+                    raise AutomationBusy(snapshot)
                 self.owner.verify()
                 repo = KblRepository(db)
                 if snapshot.seasons:
-                    repo.upsert(KblSeason, list(snapshot.seasons), fetched_at=now, only_if_newer=True)
+                    repo.upsert(KblSeason, list(snapshot.seasons), fetched_at=snapshot.checked_at, only_if_newer=True)
                 if snapshot.games:
-                    updates = repo.upsert(KblGame, list(snapshot.games), fetched_at=now, only_if_newer=True)
+                    updates = repo.upsert(KblGame, list(snapshot.games), fetched_at=snapshot.checked_at, only_if_newer=True)
             self.watch_wake.set()
             self.queue_updates(updates)
         return snapshot
 
     def schedule_loop(self):
         snapshot = None
+        pending_snapshot = None
         refresh_at = None
         refresh_failed = False
         last_complete_refresh = None
@@ -330,18 +337,29 @@ class Automation:
                         due_by_age = snapshot.checked_at + timedelta(seconds=interval)
                         refresh_at = min(refresh_at or due_by_age, due_by_age)
                         schedule_due |= snapshot.freshness(now, timedelta(seconds=interval)) == "STALE"
-                    paused_until = self.provider_paused_until(now)
+                    if pending_snapshot is not None and not pending_snapshot.reusable_at(
+                        now, timedelta(seconds=self.config.KBL_AUTOMATION_NEAR_REFRESH_SECONDS),
+                    ):
+                        pending_snapshot = None
+                    # The provider cooldown applies only to network requests,
+                    # not a retry of an already validated response's DB write.
+                    paused_until = self.provider_paused_until(now) if pending_snapshot is None else None
                     if paused_until:
                         refresh_at = max(refresh_at or paused_until, paused_until)
                     if schedule_due and not paused_until:
-                        log("SCHEDULE_REFRESH", mode=self.config.KBL_AUTOMATION_MODE)
-                        snapshot = self.schedule_step(client, now, games)
+                        if pending_snapshot is None:
+                            log("SCHEDULE_REFRESH", mode=self.config.KBL_AUTOMATION_MODE)
+                        else:
+                            log("SCHEDULE_WRITE_RETRY", mode=self.config.KBL_AUTOMATION_MODE,
+                                snapshot_checked_at=pending_snapshot.checked_at)
+                        snapshot = self.schedule_step(client, now, games, snapshot=pending_snapshot)
+                        pending_snapshot = None
                         now = self.clock()
                         if not snapshot.partial:
-                            last_complete_refresh = now
+                            last_complete_refresh = snapshot.checked_at
                         plan = self.plan_with_snapshot(games, snapshot, now)
                         interval = self.refresh_interval(plan, now, snapshot)
-                        refresh_at = now + timedelta(seconds=interval)
+                        refresh_at = snapshot.checked_at + timedelta(seconds=interval)
                         refresh_failed = False
                     with self.sessions() as db:
                         outbox = next_outbox_at(db, reminders_enabled=self.config.KBL_GAME_REMINDERS_ENABLED)
@@ -358,11 +376,20 @@ class Automation:
                         last_report = report
                     if not refresh_failed:
                         self.result("schedule")
-                except AutomationBusy:
-                    refresh_at = now + timedelta(seconds=min(self.watch_interval, self.config.KBL_AUTOMATION_RECHECK_SECONDS))
+                except AutomationBusy as exc:
+                    pending_snapshot = exc.snapshot
+                    # Measure from the actual failure, independently of Watch's
+                    # cadence. Jitter each attempt to avoid re-entering its phase.
+                    base = self.config.KBL_AUTOMATION_RECHECK_SECONDS
+                    delay = base + uniform(1, min(15, base))
+                    refresh_at = self.clock() + timedelta(seconds=delay)
                     refresh_failed = True
+                    log("AUTOMATION_BUSY", loop="schedule", reason="KBL_SYNC_LOCK",
+                        retry_at=refresh_at, retry_in_seconds=delay,
+                        snapshot_cached=pending_snapshot is not None)
                 except (SQLAlchemyError, KblProviderError, KblMappingError) as exc:
                     # Transient errors are not evidence of an empty or ended schedule.
+                    pending_snapshot = None
                     refresh_at = now + timedelta(seconds=self.config.KBL_AUTOMATION_NEAR_REFRESH_SECONDS)
                     refresh_failed = True
                     self.result("schedule", exc)
@@ -433,7 +460,7 @@ class Automation:
         updates = []
         with self.engine.begin() as lock:
             if not try_kbl_sync_lock(lock):
-                return None
+                raise AutomationBusy()
             # Fetch the entire slate for each opened day, not just the
             # games whose individual tip-off times are already close.
             responses = {}
@@ -496,6 +523,12 @@ class Automation:
                         log("GAME_WATCH_ACTIVE", games=len(plan.active), queued=queued)
                         # Cancellation and rescheduling also change queue wake times.
                         self.push_wake.set()
+                    self.result("watch")
+                except AutomationBusy:
+                    now = self.clock()
+                    retry_at = max(started + timedelta(seconds=self.watch_interval), now + timedelta(seconds=0.5))
+                    log("AUTOMATION_BUSY", loop="watch", reason="KBL_SYNC_LOCK",
+                        retry_at=retry_at, retry_in_seconds=(retry_at - now).total_seconds())
                     self.result("watch")
                 except (SQLAlchemyError, KblProviderError, KblMappingError) as exc:
                     self.result("watch", exc)

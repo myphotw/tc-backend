@@ -12,6 +12,7 @@ from app.kbl import automation_runtime
 from app.kbl.automation_runtime import Automation, healthy
 from app.kbl.automation_schedule import GameHint, fetch_schedule, overlay_schedule, plan_watch
 from app.kbl.clients import KblProviderError
+from app.kbl.models import KblGame, KblSeason
 from app.kbl.reminders import reminder_windows
 from app.kbl.services import KST
 from tests.test_kbl import game, season
@@ -246,6 +247,114 @@ def test_schedule_refresh_prefers_fifteen_minutes_for_open_or_near_day():
     assert service.refresh_interval(plan_watch([far], NOW, PREP), NOW, None) == 21600
 
 
+@pytest.mark.parametrize("near_refresh,expected_fetches,provider_paused", [
+    (900, 1, False), (900, 1, True), (120, 2, False),
+])
+def test_schedule_busy_retries_writes_with_jitter_and_refetches_only_after_expiry(
+    monkeypatch, near_refresh, expected_fetches, provider_paused,
+):
+    config = settings.model_copy(update={
+        "KBL_AUTOMATION_MODE": "active", "KBL_AUTOMATION_WATCH_SECONDS": 10,
+        "KBL_AUTOMATION_RECHECK_SECONDS": 60, "KBL_AUTOMATION_NEAR_REFRESH_SECONDS": near_refresh,
+    })
+    clock = Mock(return_value=NOW)
+    client, engine, sessions = Mock(), Mock(), Mock()
+    client.seasons.return_value = [season()]
+
+    def fetch_games(*_):
+        clock.return_value += timedelta(seconds=12)  # Time spent in the provider request.
+        return [game(gameDate="20261206", gameStart="1805")]
+
+    client.games.side_effect = fetch_games
+    engine.begin.return_value = nullcontext(None)
+    sessions.begin.return_value = sessions.return_value = nullcontext(None)
+    service = Automation(engine, sessions, Mock(), config, clock=clock, client_factory=lambda: client)
+    repo = Mock()
+    repo.upsert.return_value = []
+    monkeypatch.setattr(automation_runtime, "KblRepository", lambda _: repo)
+    monkeypatch.setattr(automation_runtime, "try_kbl_sync_lock", Mock(side_effect=[False, False, True]))
+    monkeypatch.setattr(automation_runtime, "uniform", Mock(side_effect=[3, 7]))
+    monkeypatch.setattr(automation_runtime, "next_outbox_at", lambda *_, **__: None)
+    monkeypatch.setattr(service, "read_plan", lambda now: ([hint()], plan_watch([hint()], now, PREP)))
+    reports = []
+
+    def record(status, **fields):
+        reports.append((status, fields))
+        if provider_paused and status == "AUTOMATION_BUSY":
+            # A different collector hit a provider rate limit. It should
+            # inhibit further HTTP requests, not the pending DB write.
+            service.provider_resume_at = NOW + timedelta(minutes=15)
+        if fields.get("schedule_state") == "FRESH":
+            service.request_stop()
+
+    monkeypatch.setattr(automation_runtime, "log", record)
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        assert len(waits) < 10
+        clock.return_value += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(service.stop, "wait", wait)
+    service.schedule_loop()
+
+    assert client.seasons.call_count == client.games.call_count == expected_fetches
+    assert sum(status == "SCHEDULE_REFRESH" for status, _ in reports) == expected_fetches
+    assert sum(status == "SCHEDULE_WRITE_RETRY" for status, _ in reports) == 3 - expected_fetches
+    busy = [fields for status, fields in reports if status == "AUTOMATION_BUSY"]
+    assert [fields["loop"] for fields in busy] == ["schedule", "schedule"]
+    assert all(fields["snapshot_cached"] for fields in busy)
+    assert [fields["retry_in_seconds"] for fields in busy] == [63, 67]
+    assert [fields["retry_at"] for fields in busy] == [
+        NOW + timedelta(seconds=75), NOW + timedelta(seconds=142),
+    ]
+    original_fetch_at = NOW if expected_fetches == 1 else NOW + timedelta(seconds=142)
+    assert [call.args[0] for call in repo.upsert.call_args_list] == [KblSeason, KblGame]
+    assert all(call.kwargs == {"fetched_at": original_fetch_at, "only_if_newer": True}
+               for call in repo.upsert.call_args_list)
+    completed, = [fields for _, fields in reports if fields.get("schedule_state") == "FRESH"]
+    assert completed["last_schedule_success"] == original_fetch_at
+    assert completed["next_schedule_at"] == original_fetch_at + timedelta(seconds=near_refresh)
+
+
+def test_deferred_schedule_snapshot_rejects_midnight_clock_rollback_and_newly_missing_game():
+    now = NOW.replace(hour=14, minute=59)
+    client = Mock()
+    client.seasons.return_value = [season()]
+    client.games.return_value = [game(gameDate="20261206")]
+    snapshot = fetch_schedule(client, now, 7)
+    max_age = timedelta(minutes=15)
+    assert snapshot.reusable_at(now + timedelta(seconds=30), max_age)
+    assert not snapshot.reusable_at(now + timedelta(seconds=30), timedelta(seconds=30))
+    assert not snapshot.reusable_at(now + timedelta(minutes=1), max_age)
+    assert not snapshot.reusable_at(now - timedelta(seconds=1), max_age)
+    assert not snapshot.partial
+    assert snapshot.with_known_games([hint(key="G2")]).partial
+
+
+def test_watch_lock_busy_is_logged_without_provider_call_or_changing_ten_second_interval(monkeypatch):
+    config = settings.model_copy(update={
+        "KBL_AUTOMATION_MODE": "active", "KBL_GAME_WATCH_ENABLED": True,
+        "KBL_AUTOMATION_WATCH_SECONDS": 10, "KBL_AUTOMATION_RECHECK_SECONDS": 60,
+    })
+    client, engine = Mock(), Mock()
+    engine.begin.return_value = nullcontext(None)
+    service = Automation(engine, Mock(), Mock(), config, clock=lambda: NOW, client_factory=lambda: client)
+    monkeypatch.setattr(service, "read_plan", lambda _: ([], plan_watch([hint()], NOW, PREP)))
+    monkeypatch.setattr(automation_runtime, "try_kbl_sync_lock", lambda _: False)
+    logs = Mock()
+    monkeypatch.setattr(automation_runtime, "log", logs)
+    wait = Mock(side_effect=lambda _: service.request_stop())
+    monkeypatch.setattr(service.watch_wake, "wait", wait)
+
+    service.watch_loop()
+
+    client.games.assert_not_called()
+    logs.assert_called_once_with("AUTOMATION_BUSY", loop="watch", reason="KBL_SYNC_LOCK",
+                                 retry_at=NOW + timedelta(seconds=10), retry_in_seconds=10)
+    wait.assert_called_once_with(10)
+
+
 def test_outbox_progresses_while_watch_is_blocked(monkeypatch):
     entered, release, sent = Event(), Event(), Event()
     config = settings.model_copy(update={
@@ -284,10 +393,11 @@ def test_outbox_progresses_while_watch_is_blocked(monkeypatch):
     assert not watch.is_alive() and not sender.is_alive()
 
 
-def test_watch_waits_one_minute_from_tick_start_during_game(monkeypatch):
+@pytest.mark.parametrize("watch_seconds", [10, 60])
+def test_watch_waits_configured_interval_from_tick_start_during_game(monkeypatch, watch_seconds):
     config = settings.model_copy(update={
         "KBL_AUTOMATION_MODE": "active", "KBL_GAME_WATCH_ENABLED": True,
-        "KBL_AUTOMATION_WATCH_SECONDS": 60, "KBL_AUTOMATION_RECHECK_SECONDS": 30,
+        "KBL_AUTOMATION_WATCH_SECONDS": watch_seconds, "KBL_AUTOMATION_RECHECK_SECONDS": 30,
     })
     service = Automation(Mock(), Mock(), Mock(), config, clock=lambda: NOW, client_factory=Mock())
     monkeypatch.setattr(service, "read_plan", lambda _: ([], plan_watch([hint()], NOW, PREP)))
@@ -297,7 +407,7 @@ def test_watch_waits_one_minute_from_tick_start_during_game(monkeypatch):
     monkeypatch.setattr(service.watch_wake, "wait", wait)
     service.watch_loop()
     step.assert_called_once()
-    wait.assert_called_once_with(60)
+    wait.assert_called_once_with(watch_seconds)
 
 
 def test_sigterm_handler_stops_all_loops_and_marks_heartbeat_not_ready(monkeypatch, tmp_path):

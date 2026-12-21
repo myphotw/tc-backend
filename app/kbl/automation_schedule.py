@@ -1,7 +1,7 @@
 """KBL schedule discovery, KST game-day planning, and read-only Outbox wake times."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import case, func, or_, select
@@ -155,6 +155,21 @@ class ScheduleSnapshot:
             return "PARTIAL"
         return "FRESH" if any(row["game_date"] == today for row in self.games) else "NO_GAMES"
 
+    def reusable_at(self, now: datetime, max_age: timedelta) -> bool:
+        # A deferred write must not extend the lifetime or KST date range of
+        # the original provider response, including across a clock rollback.
+        return (self.starts_on == now.astimezone(KST).date()
+                and timedelta(0) <= now - self.checked_at < max_age)
+
+    def with_known_games(self, known_games):
+        if self.partial:
+            return self
+        keys = {(g["glkey"], g["gmkey"]) for g in self.games}
+        if any(g.unfinished and self.starts_on <= g.day <= self.ends_on and g.key not in keys
+               for g in known_games):
+            return replace(self, partial=True)
+        return self
+
 
 def fetch_schedule(client, now, horizon_days, known_games=(), *, before_request=None):
     """One bounded schedule probe, no team/standing calls, no DB changes."""
@@ -209,10 +224,7 @@ def fetch_schedule(client, now, horizon_days, known_games=(), *, before_request=
             and scheduled_start_utc(g["game_date"], g["game_start"]) is None)
         for g in games
     )
-    partial |= any(
-        g.unfinished and today <= g.day <= end and g.key not in keys for g in known_games
-    )
-    return ScheduleSnapshot(today, end, now, seasons, games, partial)
+    return ScheduleSnapshot(today, end, now, seasons, games, partial).with_known_games(known_games)
 
 
 def overlay_schedule(games, snapshot):

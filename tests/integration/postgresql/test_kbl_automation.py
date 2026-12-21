@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from threading import Event
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -16,7 +18,7 @@ from app.kbl.game_watch import persist_observations
 from app.kbl.mapping import map_game, map_season
 from app.kbl.models import KblGame, KblPushDelivery, KblPushEvent, KblSeason
 from app.kbl.repositories import KblRepository
-from app.kbl.sync_lock import try_legacy_kbl_job_lock
+from app.kbl.sync_lock import try_kbl_sync_lock, try_legacy_kbl_job_lock
 from scripts.db_migrate import run_stamp_baseline, run_upgrade
 from tests.integration.postgresql.support import create_legacy_schema, run_with_engine_patch
 from tests.test_kbl import game, season
@@ -64,6 +66,81 @@ def test_active_owner_excludes_other_instances_and_legacy_jobs_and_can_recover(a
             recovered.verify()
     with engine.begin() as legacy:
         assert try_legacy_kbl_job_lock(legacy)
+
+
+def test_watch_contention_recovers_schedule_write_without_refetch_or_score_regression(automation_db):
+    engine, factory = automation_db
+    scheduled = game(gameDate="20261206", gameStart="1700")
+    live = scheduled | {"isStarted": 1, "scoreH": 21}
+    tomorrow = game(gmkey="G2", gameDate="20261207", gameStart="1800")
+    with factory.begin() as db:
+        assert persist_observations(
+            db, glkey="REG-1", rows=[map_game(scheduled, "REG-1")], starts_on=TODAY, ends_on=TODAY,
+            now=NOW - timedelta(seconds=10), max_gap=timedelta(minutes=5), event_ttl=timedelta(minutes=10),
+        ) == 0
+
+    config = settings.model_copy(update={
+        "KBL_AUTOMATION_MODE": "active", "KBL_AUTOMATION_WATCH_SECONDS": 10,
+        "KBL_GAME_REMINDERS_ENABLED": False, "KBL_PUSH_DISPATCH_ENABLED": True,
+    })
+    schedule_client, watch_client = Mock(), Mock()
+    schedule_client.seasons.return_value = [season()]
+    schedule_client.games.return_value = [scheduled, tomorrow]
+    entered, release = Event(), Event()
+
+    def fetch_live(*_):
+        entered.set()  # Watch already holds the PostgreSQL writer lock.
+        assert release.wait(10)
+        return [live]
+
+    watch_client.games.side_effect = fetch_live
+    observed_at = NOW + timedelta(seconds=10)
+    clock = Mock(return_value=observed_at)
+    with own_automation(engine, compare=False) as owner:
+        service = Automation(engine, factory, owner, config, clock=clock)
+        games, plan = service.read_plan(NOW)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(service.watch_step, watch_client, plan, NOW)
+            try:
+                assert entered.wait(5)
+                with pytest.raises(AutomationBusy) as busy:
+                    service.schedule_step(schedule_client, NOW, games)
+                snapshot = busy.value.snapshot
+                assert snapshot.checked_at == NOW
+                with factory() as db:
+                    assert db.get(KblGame, ("REG-1", "G2")) is None
+            finally:
+                release.set()
+            assert future.result(timeout=5) == 1
+
+        clock.return_value = NOW + timedelta(seconds=65)
+        games, _ = service.read_plan(clock())
+        service.schedule_step(schedule_client, clock(), games, snapshot=snapshot)
+        schedule_client.seasons.assert_called_once_with()
+        schedule_client.games.assert_called_once_with(TODAY, TODAY + timedelta(days=config.KBL_AUTOMATION_HORIZON_DAYS))
+        assert service.pending_updates['["REG-1","G1"]']["game_status"] == "LIVE"
+        with factory() as db:
+            current = db.get(KblGame, ("REG-1", "G1"))
+            assert current.is_started == 1 and current.home_score == 21
+            assert current.auto_observed_status == "LIVE" and current.fetched_at == observed_at
+            assert db.get(KblGame, ("REG-1", "G2")).fetched_at == NOW
+            assert db.get(KblSeason, "REG-1").fetched_at == NOW
+            assert db.scalars(select(KblPushEvent.event_type)).all() == ["GAME_STARTED"]
+            assert next_outbox_at(db, reminders_enabled=False) == observed_at
+
+        # A new Watch observation is not allowed to fetch while another
+        # connection holds the same transaction lock, and recovers when it ends.
+        watch_client.games.side_effect = None
+        watch_client.games.return_value = [live]
+        plan = service.read_plan(clock())[1]
+        with engine.begin() as lock:
+            assert try_kbl_sync_lock(lock)
+            with pytest.raises(AutomationBusy):
+                service.watch_step(watch_client, plan, clock())
+            assert watch_client.games.call_count == 1
+        assert service.watch_step(watch_client, plan, clock()) == 0
+        with factory() as db:
+            assert db.scalars(select(KblPushEvent.event_type)).all() == ["GAME_STARTED"]
 
 
 def test_outbox_wakes_at_future_reminder_retry_and_processing_lease(automation_db):
