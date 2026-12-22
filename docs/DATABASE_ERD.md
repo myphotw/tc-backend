@@ -14,7 +14,7 @@ preserving the `common_files` node, common raw metadata/tag rows and every
 AstroJournal edge/record. A single `MemoryKeeperReset` row is appended to the
 existing `common_change_events` feed.
 
-BookManager 관리 스키마 (`20261216_0025` 기준):
+BookManager 관리 스키마 (`20261217_0026` 기준):
 
 ```mermaid
 erDiagram
@@ -42,6 +42,8 @@ erDiagram
   catalog tag links. Legacy display strings remain in place.
 - `bookmanager_kdc_classifications`: three-digit KDC code PK, official name,
   nullable parent code FK, and activation flag independent of the parent.
+  Revision `0026` seeds 887 KDC 6 codes across three levels, plus 16 default
+  original countries, without altering existing rows or schema.
 - `bookmanager_book_covers`: UUID PK, unique book FK (RESTRICT), original SHA-256,
   plus relative paths, MIME types, byte counts and dimensions for three variants.
   `bookmanager_book_cover_cleanup` uses an independent UUID key to retain

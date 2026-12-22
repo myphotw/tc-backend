@@ -64,7 +64,8 @@ base
   -> 20261214_0022 (BookManager catalog)
   -> 20261215_0023 (BookManager ISBN, tags, and reading records)
   -> 20261215_0024 (BookManager classification catalogs)
-  -> 20261216_0025 (BookManager covers and storage cleanup, head)
+  -> 20261216_0025 (BookManager covers and storage cleanup)
+  -> 20261217_0026 (BookManager country and KDC 6 seeds, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -126,6 +127,19 @@ roll-forward or a reviewed restore.
 one cover per book with a RESTRICT FK. The cleanup table has no book FK so
 pending deletes remain recoverable after book deletion. Downgrade refuses
 while either table holds data. Apply before starting the updated API.
+
+`20261217_0026` adds the missing rows from 16 default original countries and
+the 887 assigned three-digit KDC 6 codes. It contains no schema DDL and
+works through both the ordinary upgrade and the fresh DB bootstrap path.
+The immutable CSV and source/usage details are in
+[migrations/data](../migrations/data/README.md). Existing country IDs,
+names, activation states, sort orders, KDC names, activation flags, and book
+references are preserved with conflict-ignore inserts. A conflicting
+existing KDC parent aborts the migration. The write transaction uses the same
+catalog advisory lock as the BookManager API. Downgrade is intentionally
+refused because the new rows may be referenced or customized; roll forward
+or use a reviewed restore instead. No network requests are made at migration
+time.
 
 Native local runs default to `./BookManagerData/covers`.
 The NAS backend binds `/volume1/Server/BookManager/covers` into the container

@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
+from importlib import import_module
 from threading import Barrier
 
 import pytest
@@ -23,7 +24,7 @@ from tests.integration.postgresql.support import create_legacy_schema, run_with_
 
 
 pytestmark = pytest.mark.postgresql_integration
-REVISION = "20261216_0025"
+REVISION = "20261217_0026"
 BASE = "/api/bookmanager"
 
 
@@ -388,7 +389,10 @@ def test_shared_catalog_assignments_rename_and_deletion_policy(client):
     countries = f"{settings}/countries"
     category = client.post(categories, json={"name": "  소설  ", "sort_order": 5}).json()
     tag = client.post(tags, json={"name": "SF"}).json()
-    country = client.post(countries, json={"name": " 대한민국 "}).json()
+    country = next(row for row in client.get(countries).json() if row["name"] == "대한민국")
+    assert client.post(countries, json={"name": " 대한민국 "}).status_code == 409
+    custom_country = client.post(countries, json={"name": " 뉴질랜드 "})
+    assert custom_country.status_code == 201 and custom_country.json()["name"] == "뉴질랜드"
     duplicate = client.post(tags, json={"name": " sf "})
     assert duplicate.status_code == 409
     assert duplicate.json()["detail"]["code"] == "BOOKMANAGER_CATALOG_NAME_EXISTS"
@@ -438,19 +442,100 @@ def test_kdc_parent_disable_preserves_saved_books_and_own_child_state(client):
     kdc = f"{BASE}/catalog-settings/kdc"
     books = f"{BASE}/books"
     rows = client.get(kdc).json()
+    by_code = {row["code"]: row for row in rows}
+    assert len(rows) == len(by_code) == 887
     assert len([row for row in rows if row["parent_code"] is None]) == 10
-    assert {row["code"] for row in rows if row["parent_code"]} == {"810", "820", "910"}
-    first = client.post(books, json={"title": "기존 도서", "kdc_code": "810"}).json()
+    assert by_code["810"]["parent_code"] == "800"
+    assert by_code["813"]["parent_code"] == "810"
+    first = client.post(books, json={"title": "기존 도서", "kdc_code": "813"}).json()
     assert client.patch(f"{kdc}/800", json={"is_active": False}).status_code == 200
-    assert not any(row["code"] == "810" for row in client.get(kdc).json())
-    child = next(row for row in client.get(kdc, params={"include_inactive": True}).json() if row["code"] == "810")
-    assert child["is_active"] is True and child["effective_is_active"] is False
-    assert client.get(f"{books}/{first['id']}").json()["kdc_code"] == "810"
-    assert client.post(books, json={"title": "새 도서", "kdc_code": "810"}).status_code == 409
-    assert client.post(books, json={"title": "미확인 코드", "kdc_code": "811"}).status_code == 404
+    assert not any(row["code"] in {"810", "813"} for row in client.get(kdc).json())
+    inactive = {row["code"]: row for row in client.get(kdc, params={"include_inactive": True}).json()}
+    for code in ("810", "813"):
+        assert inactive[code]["is_active"] is True and inactive[code]["effective_is_active"] is False
+        assert client.post(books, json={"title": "새 도서", "kdc_code": code}).status_code == 409
+    assert client.patch(f"{kdc}/813", json={"is_active": True}).json()["effective_is_active"] is False
+    assert client.get(f"{books}/{first['id']}").json()["kdc_code"] == "813"
+    assert client.patch(f"{books}/{first['id']}", json={"kdc_code": "813"}).status_code == 200
+    assert client.post(books, json={"title": "미확인 코드", "kdc_code": "002"}).status_code == 404
     assert client.patch(f"{kdc}/810", json={"is_active": False}).status_code == 200
     assert client.patch(f"{kdc}/800", json={"is_active": True}).status_code == 200
-    assert not any(row["code"] == "810" for row in client.get(kdc).json())
+    assert not any(row["code"] in {"810", "813"} for row in client.get(kdc).json())
+    assert client.patch(f"{kdc}/810", json={"is_active": True}).json()["effective_is_active"] is True
+    assert any(row["code"] == "813" for row in client.get(kdc).json())
+
+
+def test_catalog_seed_preserves_existing_settings_and_is_repeatable(postgresql_engine, migration_engine_factory):
+    create_legacy_schema(postgresql_engine)
+    run_with_engine_patch(migration_engine_factory, run_stamp_baseline)
+    run_with_engine_patch(migration_engine_factory, lambda: run_upgrade("20261216_0025"))
+    with postgresql_engine.begin() as connection:
+        country_id = connection.execute(text(
+            "INSERT INTO bookmanager_original_countries (name, name_key, is_active, sort_order) "
+            "VALUES ('대한민국', '대한민국', false, 42) RETURNING id"
+        )).scalar_one()
+        custom_id = connection.execute(text(
+            "INSERT INTO bookmanager_original_countries (name, name_key, sort_order) "
+            "VALUES ('뉴질랜드', '뉴질랜드', 12) RETURNING id"
+        )).scalar_one()
+        connection.execute(text(
+            "UPDATE bookmanager_kdc_classifications SET is_active = false WHERE code IN ('800', '810')"
+        ))
+        connection.execute(text(
+            "INSERT INTO bookmanager_kdc_classifications (code, name, parent_code, is_active) "
+            "VALUES ('812', '기존 표목', '810', false)"
+        ))
+        connection.execute(text(
+            "INSERT INTO bookmanager_books (title, original_country_id, kdc_code) "
+            "VALUES ('Existing', :country_id, '810')"
+        ), {"country_id": country_id})
+        old_kdc = connection.execute(text(
+            "SELECT code, name, parent_code, is_active FROM bookmanager_kdc_classifications ORDER BY code"
+        )).all()
+
+    run_with_engine_patch(migration_engine_factory, lambda: run_upgrade(REVISION))
+    seed = import_module("migrations.versions.20261217_0026_bookmanager_catalog_seed")
+    with postgresql_engine.begin() as connection:
+        country_query = text(
+            "SELECT id, name, name_key, is_active, sort_order FROM bookmanager_original_countries ORDER BY id"
+        )
+        kdc_query = text(
+            "SELECT code, name, parent_code, is_active FROM bookmanager_kdc_classifications ORDER BY code"
+        )
+        country_rows = connection.execute(country_query).all()
+        kdc_rows = connection.execute(kdc_query).all()
+        assert len(country_rows) == 17
+        assert {row.name for row in country_rows} == {*seed._COUNTRIES, "뉴질랜드"}
+        assert (country_id, "대한민국", "대한민국", False, 42) in country_rows
+        assert (custom_id, "뉴질랜드", "뉴질랜드", True, 12) in country_rows
+        assert len(kdc_rows) == 887
+        assert all(row in kdc_rows for row in old_kdc)
+        assert ("813", "810", True) in [
+            (row.code, row.parent_code, row.is_active) for row in kdc_rows
+        ]
+        assert connection.execute(text(
+            "SELECT original_country_id, kdc_code FROM bookmanager_books WHERE title = 'Existing'"
+        )).one() == (country_id, "810")
+        seed._seed_catalogs(connection)
+        assert connection.execute(country_query).all() == country_rows
+        assert connection.execute(kdc_query).all() == kdc_rows
+
+
+def test_catalog_seed_rejects_conflicting_existing_parent_before_inserting(
+    postgresql_engine, migration_engine_factory,
+):
+    create_legacy_schema(postgresql_engine)
+    run_with_engine_patch(migration_engine_factory, run_stamp_baseline)
+    run_with_engine_patch(migration_engine_factory, lambda: run_upgrade("20261216_0025"))
+    seed = import_module("migrations.versions.20261217_0026_bookmanager_catalog_seed")
+    with postgresql_engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE bookmanager_kdc_classifications SET parent_code = '900' WHERE code = '810'"
+        ))
+        with pytest.raises(RuntimeError, match="Existing KDC parent differs"):
+            seed._seed_catalogs(connection)
+        assert connection.execute(text("SELECT count(*) FROM bookmanager_original_countries")).scalar_one() == 0
+        assert connection.execute(text("SELECT count(*) FROM bookmanager_kdc_classifications")).scalar_one() == 13
 
 
 def test_concurrent_isbn_registration_allows_only_one_book(migrated_engine):

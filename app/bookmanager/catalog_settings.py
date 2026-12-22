@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
 from sqlalchemy import func, select, text, update
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session
 
 from app.bookmanager.models import Book, BookTag, CatalogTag, KdcClassification, OriginalCountry, PrimaryCategory
 from app.bookmanager.schemas import (
@@ -104,21 +105,17 @@ class BookCatalogSettings:
             self.db.delete(entry)
 
     def list_kdc(self, *, include_inactive: bool) -> list[KdcResponse]:
-        parent = aliased(KdcClassification)
-        query = (
-            select(KdcClassification, parent).select_from(KdcClassification)
-            .outerjoin(parent, parent.code == KdcClassification.parent_code)
-            .order_by(KdcClassification.code)
-        )
-        rows = (self._kdc_response(entry, group) for entry, group in self.db.execute(query))
+        query = select(KdcClassification).order_by(KdcClassification.code)
+        entries = {entry.code: entry for entry in self.db.scalars(query)}
+        rows = (self._kdc_response(entry, entries.get) for entry in entries.values())
         return [row for row in rows if include_inactive or row.effective_is_active]
 
     def set_kdc_active(self, code: str, is_active: bool) -> KdcResponse:
         with self.db.begin():
             lock_catalog(self.db)
-            entry, parent = self._get_kdc(code)
+            entry = self._get_kdc(code)
             entry.is_active = is_active
-            return self._kdc_response(entry, parent)
+            return self._kdc_response(entry, self._find_kdc)
 
     def assign(self, book: Book, changes: dict) -> None:
         """Apply explicit assignment fields; caller holds the catalog lock."""
@@ -154,8 +151,10 @@ class BookCatalogSettings:
             if code is None:
                 book.kdc = None
             else:
-                entry, parent = self._get_kdc(code)
-                self._require_active(self._kdc_response(entry, parent).effective_is_active, retained=book.kdc_code == code)
+                entry = self._get_kdc(code)
+                self._require_active(
+                    self._kdc_response(entry, self._find_kdc).effective_is_active, retained=book.kdc_code == code,
+                )
                 book.kdc = entry
 
         if "tags" in changes or "tag_ids" in changes:
@@ -218,12 +217,14 @@ class BookCatalogSettings:
         if self.db.scalar(query) is not None:
             raise _conflict("BOOKMANAGER_CATALOG_NAME_EXISTS", "A catalog entry with this name already exists")
 
-    def _get_kdc(self, code: str):
-        entry = self.db.get(KdcClassification, code)
+    def _find_kdc(self, code: str) -> KdcClassification | None:
+        return self.db.get(KdcClassification, code)
+
+    def _get_kdc(self, code: str) -> KdcClassification:
+        entry = self._find_kdc(code)
         if entry is None:
             raise HTTPException(404, detail="KDC code not found")
-        parent = self.db.get(KdcClassification, entry.parent_code) if entry.parent_code is not None else None
-        return entry, parent
+        return entry
 
     @staticmethod
     def _require_active(active: bool, *, retained: bool) -> None:
@@ -238,8 +239,24 @@ class BookCatalogSettings:
         )
 
     @staticmethod
-    def _kdc_response(entry: KdcClassification, parent: KdcClassification | None) -> KdcResponse:
+    def _kdc_response(
+        entry: KdcClassification, find: Callable[[str], KdcClassification | None],
+    ) -> KdcResponse:
+        effective = entry.is_active
+        visited = {entry.code}
+        parent_code = entry.parent_code
+        while effective and parent_code is not None:
+            if parent_code in visited:
+                effective = False
+                break
+            visited.add(parent_code)
+            parent = find(parent_code)
+            if parent is None:
+                effective = False
+                break
+            effective = parent.is_active
+            parent_code = parent.parent_code
         return KdcResponse(
             code=entry.code, name=entry.name, parent_code=entry.parent_code, is_active=entry.is_active,
-            effective_is_active=entry.is_active and (parent is None or parent.is_active),
+            effective_is_active=effective,
         )

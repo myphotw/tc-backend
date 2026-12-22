@@ -41,6 +41,16 @@ def test_bootstrap_empty_reaches_head_with_both_schema_owners(empty_bootstrap_da
         assert inspector.has_table("common_files", schema="public")
         assert inspector.has_table("astro_equipment", schema="public")
         assert inspector.has_table("bookmanager_books", schema="public")
+        countries = connection.execute(text(
+            "SELECT name FROM bookmanager_original_countries WHERE is_active"
+        )).scalars().all()
+        assert set(countries) == {
+            "대한민국", "일본", "중국", "대만", "미국", "영국", "프랑스", "독일",
+            "러시아", "이탈리아", "스페인", "캐나다", "호주", "인도", "스웨덴", "네덜란드",
+        }
+        assert connection.execute(text(
+            "SELECT count(*) FROM bookmanager_kdc_classifications WHERE is_active"
+        )).scalar_one() == 887
         assert "capture_filters" in {
             column["name"] for column in inspector.get_columns(
                 "astro_observation_records", schema="public",
