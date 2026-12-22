@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from app.bookmanager.catalog_schemas import (
     CatalogSearchItem, CatalogSearchQuery, CatalogSearchResponse,
 )
+from app.bookmanager.data4library_client import Data4LibraryClient
 from app.bookmanager.nlk_isbn_client import NlkEncodingTrace, NlkIsbnClient, NlkIsbnError
 from app.common.config import settings
 
@@ -145,10 +146,29 @@ class BookCatalogService:
         )
         try:
             payload = NlkIsbnClient().search(api_key, params, encoding_trace=trace)
-            return _map_response(payload, query, trace=trace)
+            result = _map_response(payload, query, trace=trace)
         except NlkIsbnError as exc:
             status, code, message = _ERRORS[exc.args[0]]
             raise HTTPException(status, detail={"code": code, "message": message}) from None
         finally:
             if trace is not None:
                 trace.emit()
+
+        self._fill_missing_cover(result, query.isbn)
+        return result
+
+    @staticmethod
+    def _fill_missing_cover(result: CatalogSearchResponse, isbn: str | None) -> None:
+        if not isbn:
+            return
+        missing = [item for item in result.items if item.isbn == isbn and item.cover_url is None]
+        if not missing:
+            return
+        key = settings.BOOKMANAGER_DATA4LIBRARY_API_KEY
+        if key is None or not (api_key := key.get_secret_value().strip()):
+            return
+        # One lookup per ISBN search, even when NLK returns duplicate rows.
+        cover_url = Data4LibraryClient().cover_url(api_key, isbn)
+        if cover_url is not None:
+            for item in missing:
+                item.cover_url = cover_url

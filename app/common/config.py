@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     WEATHER_API_KEY: str | None = None
     ASTROMETRY_API_KEY: str | None = None
     BOOKMANAGER_NLK_ISBN_API_KEY: SecretStr | None = None
+    BOOKMANAGER_DATA4LIBRARY_API_KEY: SecretStr | None = None
     API_CLIENT_TIMEOUT: int = 30
     API_CLIENT_RETRY_COUNT: int = 3
 
