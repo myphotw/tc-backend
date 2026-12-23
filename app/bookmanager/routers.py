@@ -11,8 +11,8 @@ from app.bookmanager.catalog_settings_router import router as catalog_settings_r
 from app.bookmanager.cover_router import router as cover_router
 from app.bookmanager.reading_service import BookReadingService
 from app.bookmanager.schemas import (
-    BookCreate, BookDeletionEligibility, BookIsbnCheckResponse, BookOwnershipUpdate,
-    BookResponse, BookUpdate, FamilyReadingStatisticsResponse,
+    BookCreate, BookDeletionEligibility, BookFamilyReadingRecordsResponse, BookIsbnCheckResponse,
+    BookOwnershipUpdate, BookResponse, BookUpdate, FamilyReadingStatisticsResponse,
     FamilyTagReadingStatisticsResponse, Ownership, ProfileResponse, ProfileWrite,
     ReadingRecordResponse, ReadingRecordUpdate, ReadingStatisticsResponse,
     ResourceId, SeriesCreate, SeriesResponse, TagReadingStatisticsResponse, UtcTimestamp,
@@ -124,6 +124,13 @@ def permanent_delete_book(
         book_id, confirm_book_id=confirm_book_id, expected_unowned_at=expected_unowned_at,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/books/{book_id}/reading-records", response_model=BookFamilyReadingRecordsResponse)
+def list_book_reading_records(
+    book_id: ResourceId, db: Db, include_inactive: bool = False,
+) -> BookFamilyReadingRecordsResponse:
+    return BookReadingService(db).list_book_records(book_id, include_inactive=include_inactive)
 
 
 @router.get("/profiles/{profile_id}/reading-records", response_model=list[ReadingRecordResponse])

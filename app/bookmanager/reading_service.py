@@ -7,12 +7,13 @@ from fractions import Fraction
 from itertools import groupby
 
 from fastapi import HTTPException
-from sqlalchemy import extract, func, null, select
+from sqlalchemy import and_, extract, false, func, null, select
 from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 
 from app.bookmanager.models import Book, BookReadingRecord, BookTag, Profile
 from app.bookmanager.schemas import (
+    BookFamilyReadingRecordItem, BookFamilyReadingRecordsResponse,
     FamilyReadingMonthCount, FamilyReadingStatisticsResponse, FamilyTagReadingStatisticsResponse,
     ReadingMonthCount, ReadingRecordResponse, ReadingRecordUpdate,
     ReadingStatisticsResponse, TagReadingCount, TagReadingStatisticsResponse,
@@ -39,6 +40,32 @@ class BookReadingService:
         if record is None:
             return self._unrecorded(profile_id, book_id)
         return ReadingRecordResponse.model_validate(record)
+
+    def list_book_records(
+        self, book_id: int, *, include_inactive: bool = False,
+    ) -> BookFamilyReadingRecordsResponse:
+        self._get_book(book_id)
+        query = (
+            select(
+                Profile.id.label("profile_id"),
+                Profile.name.label("profile_name"),
+                Profile.deactivated_at.is_(None).label("profile_is_active"),
+                func.coalesce(BookReadingRecord.is_read, false()).label("is_read"),
+                BookReadingRecord.rating, BookReadingRecord.read_on, BookReadingRecord.review,
+            )
+            .select_from(Profile)
+            .outerjoin(BookReadingRecord, and_(
+                BookReadingRecord.profile_id == Profile.id,
+                BookReadingRecord.book_id == book_id,
+            ))
+            .order_by(Profile.id)
+        )
+        if not include_inactive:
+            query = query.where(Profile.deactivated_at.is_(None))
+        return BookFamilyReadingRecordsResponse(
+            book_id=book_id,
+            items=[BookFamilyReadingRecordItem.model_validate(row) for row in self.db.execute(query).mappings()],
+        )
 
     def update_record(
         self, profile_id: int, book_id: int, payload: ReadingRecordUpdate,

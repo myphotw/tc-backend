@@ -275,6 +275,21 @@ class ReadingRecordResponse(BaseModel):
     updated_at: UtcTimestamp | None
 
 
+class BookFamilyReadingRecordItem(BaseModel):
+    profile_id: ResourceId
+    profile_name: str
+    profile_is_active: bool
+    is_read: bool
+    rating: int | None
+    read_on: date | None
+    review: str | None
+
+
+class BookFamilyReadingRecordsResponse(BaseModel):
+    book_id: ResourceId
+    items: list[BookFamilyReadingRecordItem]
+
+
 class ReadingMonthCount(BaseModel):
     month: int
     books_read: int

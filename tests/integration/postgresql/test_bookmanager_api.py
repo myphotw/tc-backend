@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image, PngImagePlugin
-from sqlalchemy import inspect, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.orm import Session
 
 from app.bookmanager.routers import router
@@ -649,6 +649,123 @@ def test_reading_records_are_profile_scoped_and_protect_removed_book(client):
     })
     assert blocked.status_code == 409
     assert client.get(path).json() == unread
+
+
+def test_book_family_reading_records_include_unrecorded_profiles_without_writes(client, migrated_engine):
+    first = client.get(f"{BASE}/profiles").json()[0]
+    second = client.post(f"{BASE}/profiles", json={"name": "두 번째"}).json()
+    third = client.post(f"{BASE}/profiles", json={"name": "세 번째"}).json()
+    book_id = client.post(f"{BASE}/books", json={"title": "공유 도서"}).json()["id"]
+    other_book_id = client.post(f"{BASE}/books", json={"title": "다른 도서"}).json()["id"]
+    path = f"{BASE}/books/{book_id}/reading-records"
+    first_path = f"{BASE}/profiles/{first['id']}/reading-records/{book_id}"
+    second_path = f"{BASE}/profiles/{second['id']}/reading-records/{book_id}"
+    third_path = f"{BASE}/profiles/{third['id']}/reading-records/{book_id}"
+
+    first_saved = client.patch(first_path, json={
+        "is_read": True, "read_on": "2026-12-15", "rating": 5, "review": "첫 서평",
+    })
+    second_saved = client.patch(second_path, json={
+        "is_read": False, "read_on": "2026-12-16", "rating": 3, "review": "두 번째 서평",
+    })
+    assert first_saved.status_code == second_saved.status_code == 200
+    # A record for a different book must not remove or populate the third profile.
+    assert client.patch(f"{BASE}/profiles/{third['id']}/reading-records/{other_book_id}", json={
+        "is_read": True, "read_on": "2026-12-17", "rating": 4, "review": "다른 책 서평",
+    }).status_code == 200
+
+    snapshot = text("SELECT * FROM bookmanager_reading_records ORDER BY profile_id, book_id")
+    with migrated_engine.connect() as connection:
+        before = connection.execute(snapshot).all()
+
+    statements = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(migrated_engine, "before_cursor_execute", capture)
+    try:
+        response = client.get(path)
+    finally:
+        event.remove(migrated_engine, "before_cursor_execute", capture)
+
+    assert response.status_code == 200
+    assert response.json() == {"book_id": book_id, "items": [
+        {
+            "profile_id": first["id"], "profile_name": first["name"], "profile_is_active": True,
+            "is_read": True, "rating": 5, "read_on": "2026-12-15", "review": "첫 서평",
+        },
+        {
+            "profile_id": second["id"], "profile_name": second["name"], "profile_is_active": True,
+            "is_read": False, "rating": 3, "read_on": "2026-12-16", "review": "두 번째 서평",
+        },
+        {
+            "profile_id": third["id"], "profile_name": third["name"], "profile_is_active": True,
+            "is_read": False, "rating": None, "read_on": None, "review": None,
+        },
+    ]}
+    # Allow the fixture's SET TIME ZONE, but only two application SELECTs.
+    verbs = [statement.lstrip().split()[0].upper() for statement in statements]
+    assert verbs.count("SELECT") == 2
+    assert set(verbs) <= {"SELECT", "SET"}
+    with migrated_engine.connect() as connection:
+        assert connection.execute(snapshot).all() == before
+
+    # The existing per-profile endpoints still return their original DTOs.
+    assert client.get(first_path).json() == first_saved.json()
+    assert client.get(second_path).json() == second_saved.json()
+    assert client.get(f"{BASE}/profiles/{first['id']}/reading-records").json() == [first_saved.json()]
+    assert client.get(third_path).json() == {
+        "profile_id": third["id"], "book_id": book_id, "is_read": False,
+        "read_on": None, "rating": None, "review": None, "created_at": None, "updated_at": None,
+    }
+
+
+def test_book_family_reading_records_inactive_profiles_and_unowned_book(client):
+    active = client.get(f"{BASE}/profiles").json()[0]
+    inactive = client.post(f"{BASE}/profiles", json={"name": "이전 프로필"}).json()
+    inactive_without_record = client.post(f"{BASE}/profiles", json={"name": "기록 없음"}).json()
+    book_id = client.post(f"{BASE}/books", json={"title": "제거된 도서"}).json()["id"]
+    book_path = f"{BASE}/books/{book_id}"
+    path = f"{book_path}/reading-records"
+    assert client.patch(f"{BASE}/profiles/{inactive['id']}/reading-records/{book_id}", json={
+        "is_read": True, "read_on": "2026-12-15", "rating": 4, "review": "보존할 서평",
+    }).status_code == 200
+    assert client.delete(f"{BASE}/profiles/{inactive['id']}").status_code == 204
+    assert client.delete(f"{BASE}/profiles/{inactive_without_record['id']}").status_code == 204
+    assert client.delete(book_path).status_code == 204
+    assert client.get(book_path).json()["is_owned"] is False
+
+    active_item = {
+        "profile_id": active["id"], "profile_name": active["name"], "profile_is_active": True,
+        "is_read": False, "rating": None, "read_on": None, "review": None,
+    }
+    default = client.get(path)
+    assert default.status_code == 200
+    assert default.json() == {"book_id": book_id, "items": [active_item]}
+    assert client.get(path, params={"include_inactive": False}).json() == default.json()
+
+    included = client.get(path, params={"include_inactive": True})
+    assert included.status_code == 200
+    assert included.json() == {"book_id": book_id, "items": [
+        active_item,
+        {
+            "profile_id": inactive["id"], "profile_name": inactive["name"], "profile_is_active": False,
+            "is_read": True, "rating": 4, "read_on": "2026-12-15", "review": "보존할 서평",
+        },
+        {
+            "profile_id": inactive_without_record["id"], "profile_name": inactive_without_record["name"],
+            "profile_is_active": False, "is_read": False, "rating": None, "read_on": None, "review": None,
+        },
+    ]}
+
+
+def test_book_family_reading_records_rejects_missing_book(client):
+    path = f"{BASE}/books/2147483647/reading-records"
+    for include_inactive in (False, True):
+        response = client.get(path, params={"include_inactive": include_inactive})
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Book not found"}
 
 
 def test_delete_reading_record_updates_statistics_and_preserves_other_profile(client):

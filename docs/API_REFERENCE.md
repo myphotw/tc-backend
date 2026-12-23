@@ -49,6 +49,7 @@ external deployment.
 | GET | `/books/{book_id}/deletion-eligibility` | `{book_id, can_delete, unowned_at, reading_record_count, reason}` |
 | DELETE | `/books/{book_id}/permanent` | `confirm_book_id`와 `expected_unowned_at` 쿼리 파라미터 필수. 성공 시 `204` |
 | GET | `/profiles/{profile_id}/reading-records` | 저장된 독서 기록 배열 |
+| GET | `/books/{book_id}/reading-records` | 도서별 가족 독서 기록. `include_inactive` 기본 `false` |
 | GET / PATCH | `/profiles/{profile_id}/reading-records/{book_id}` | 단건 조회 / 부분 수정 및 최초 저장 |
 | DELETE | `/profiles/{profile_id}/reading-records/{book_id}` | 해당 프로필의 독서 기록 영구 삭제. `204` |
 | GET | `/profiles/{profile_id}/statistics` | 권 수와 연도별 월 집계. 선택 쿼리 `year` |
@@ -88,6 +89,33 @@ DELETE는 해당 프로필·도서 조합의 기록 행만 삭제하며, 활성 
 프로필 또는 도서가 없으면 `404`입니다. 삭제 후 단건 조회는 미등록 기본값을
 반환하며 목록과 개인·가족 통계에서 해당 기록을 제외합니다. 도서 영구 삭제
 검사에서는 남아 있는 다른 프로필의 기록만 계속 차단 사유가 됩니다.
+
+도서별 가족 독서 기록 조회는 `GET /api/bookmanager/books/{book_id}/reading-records`를
+사용합니다. 응답은 `200`과 다음 구조입니다.
+
+```json
+{
+  "book_id": 125,
+  "items": [
+    {
+      "profile_id": 1,
+      "profile_name": "아빠",
+      "profile_is_active": true,
+      "is_read": true,
+      "rating": 5,
+      "read_on": "2026-12-15",
+      "review": "서평 내용"
+    }
+  ]
+}
+```
+
+기본 조회는 모든 활성 프로필을 ID 오름차순으로 반환합니다. 독서 기록이 없는
+프로필도 `is_read: false`, `rating: null`, `read_on: null`, `review: null`로
+포함되며 DB에 새 기록을 생성하지 않습니다. `include_inactive=true`이면
+비활성 프로필도 포함하여 과거 기록을 조회할 수 있습니다. 소장 여부와 관계없이
+조회할 수 있으며 존재하지 않는 도서는 `404`입니다. 기존 프로필별 독서 기록
+조회·수정·삭제 및 통계 계약은 변경되지 않습니다.
 
 통계는 해당 프로필에서 현재 `is_read=true`인 **도서 한 권당 1회**를 집계합니다.
 제거된 도서도 독서 기록이 남아 있으면 포함합니다.
