@@ -25,6 +25,7 @@ PREP = timedelta(minutes=65)
 
 @pytest.mark.parametrize("revision", [
     "20261213_0021", "20261214_0022", "20261215_0023", "20261215_0024", "20261216_0025", "20261217_0026",
+    "20261223_0027",
 ])
 def test_schema_guard_accepts_compatible_revisions(revision):
     connection = Mock()

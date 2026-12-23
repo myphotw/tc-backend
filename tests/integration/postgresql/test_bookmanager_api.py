@@ -15,6 +15,7 @@ from app.bookmanager.routers import router
 from app.bookmanager import cover_storage
 from app.bookmanager.cover_service import BookCoverService
 from app.bookmanager.cover_storage import BookCoverStorage
+from app.bookmanager.recommendation_service import BookRecommendationService
 from app.bookmanager.schemas import BookCreate
 from app.bookmanager.service import BookManagerService
 from app.common.config import settings
@@ -24,7 +25,7 @@ from tests.integration.postgresql.support import create_legacy_schema, run_with_
 
 
 pytestmark = pytest.mark.postgresql_integration
-REVISION = "20261217_0026"
+REVISION = "20261223_0027"
 BASE = "/api/bookmanager"
 
 
@@ -932,6 +933,222 @@ def test_family_statistics_count_active_profile_reads_and_distinct_books(client,
     restored = client.get(path, params={"year": 2026}).json()
     assert (restored["books_read"], restored["unique_books_read"]) == (3, 2)
     assert client.get(f"{path}/tags", params={"year": 2026}).json()["tagged_books"] == 3
+
+
+def test_recommendations_are_idempotent_and_independent_of_reading_records(client):
+    first = client.get(f"{BASE}/profiles").json()[0]
+    second = client.post(f"{BASE}/profiles", json={"name": "가족"}).json()
+    book = client.post(f"{BASE}/books", json={"title": "추천 도서"}).json()
+    book_id = book["id"]
+    first_recommend = f"{BASE}/profiles/{first['id']}/recommendations/{book_id}"
+    second_recommend = f"{BASE}/profiles/{second['id']}/recommendations/{book_id}"
+    book_recommend = f"{BASE}/books/{book_id}/recommendations"
+    first_reading = f"{BASE}/profiles/{first['id']}/reading-records/{book_id}"
+
+    # Recommendation requires neither a reading record nor a rating.
+    created = client.put(first_recommend)
+    assert created.status_code == 200
+    saved = created.json()
+    assert saved == {"profile_id": first["id"], "book_id": book_id, "created_at": saved["created_at"]}
+    assert saved["created_at"].endswith("Z")
+    assert client.put(first_recommend).json() == saved
+    other = client.put(second_recommend)
+    assert other.status_code == 200
+    first_item = {
+        "profile_id": first["id"], "profile_name": first["name"],
+        "profile_is_active": True, "created_at": saved["created_at"],
+    }
+    second_item = {
+        "profile_id": second["id"], "profile_name": second["name"],
+        "profile_is_active": True, "created_at": other.json()["created_at"],
+    }
+    both = {"book_id": book_id, "recommendation_count": 2, "items": [first_item, second_item]}
+    assert client.get(book_recommend).json() == both
+    assert client.get(f"{BASE}/profiles/{first['id']}/recommendations").json() == [
+        {"book": book, "created_at": saved["created_at"]},
+    ]
+    assert client.get(first_reading).json()["created_at"] is None
+    assert client.get(f"{BASE}/statistics/family").json()["books_read"] == 0
+
+    assert client.patch(first_reading, json={
+        "is_read": True, "read_on": "2026-12-15", "rating": 5, "review": "서평",
+    }).status_code == 200
+    assert client.patch(first_reading, json={"is_read": False, "rating": None, "review": None}).status_code == 200
+    assert client.delete(first_reading).status_code == 204
+    assert client.get(book_recommend).json() == both
+    # The recommendation uses the current profile name, not a snapshot.
+    assert client.patch(f"{BASE}/profiles/{second['id']}", json={"name": "새 이름"}).status_code == 200
+    second_item["profile_name"] = "새 이름"
+    assert client.get(book_recommend).json() == both
+
+    reading = client.patch(first_reading, json={"rating": 2, "review": "보존할 서평"}).json()
+    assert client.delete(first_recommend).status_code == 204
+    assert client.delete(first_recommend).status_code == 204
+    assert client.get(first_reading).json() == reading
+    assert client.get(book_recommend).json() == {"book_id": book_id, "recommendation_count": 1, "items": [second_item]}
+    assert client.get(f"{BASE}/profiles/{first['id']}/recommendations").json() == []
+
+
+def test_recommendations_concurrent_registration_retains_one_timestamp(client, migrated_engine):
+    profile_id = client.get(f"{BASE}/profiles").json()[0]["id"]
+    book_id = client.post(f"{BASE}/books", json={"title": "Concurrent recommendation"}).json()["id"]
+    barrier = Barrier(2)
+
+    def recommend():
+        with Session(migrated_engine) as session:
+            barrier.wait(timeout=5)
+            return BookRecommendationService(session).recommend(profile_id, book_id).model_dump()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(recommend) for _ in range(2)]
+        first, second = [future.result(timeout=15) for future in futures]
+    assert first == second
+    with migrated_engine.connect() as connection:
+        assert connection.execute(text(
+            "SELECT profile_id, book_id, created_at FROM bookmanager_book_recommendations"
+        )).all() == [(profile_id, book_id, first["created_at"])]
+
+
+def test_recommendations_preserve_inactive_and_unowned_records(client):
+    first = client.get(f"{BASE}/profiles").json()[0]
+    inactive = client.post(f"{BASE}/profiles", json={"name": "이전 프로필"}).json()
+    other = client.post(f"{BASE}/profiles", json={"name": "다른 가족"}).json()
+    book_id = client.post(f"{BASE}/books", json={"title": "미소장 전환"}).json()["id"]
+    book_path = f"{BASE}/books/{book_id}"
+    first_path = f"{BASE}/profiles/{first['id']}/recommendations/{book_id}"
+    inactive_path = f"{BASE}/profiles/{inactive['id']}/recommendations/{book_id}"
+    other_path = f"{BASE}/profiles/{other['id']}/recommendations/{book_id}"
+    saved = client.put(first_path).json()
+    old = client.put(inactive_path).json()
+    assert client.delete(f"{BASE}/profiles/{inactive['id']}").status_code == 204
+    for response in (client.put(inactive_path), client.delete(inactive_path)):
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "BOOKMANAGER_PROFILE_INACTIVE"
+
+    assert client.delete(book_path).status_code == 204
+    assert client.put(first_path).json() == saved  # Replay is not a new registration.
+    blocked = client.put(other_path)
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "BOOKMANAGER_BOOK_MUST_BE_OWNED"
+    default = client.get(f"{book_path}/recommendations").json()
+    assert default["recommendation_count"] == 1
+    assert default["items"][0]["profile_id"] == first["id"]
+    included = client.get(f"{book_path}/recommendations", params={"include_inactive": True}).json()
+    assert included["recommendation_count"] == 2
+    assert included["items"][1] == {
+        "profile_id": inactive["id"], "profile_name": inactive["name"],
+        "profile_is_active": False, "created_at": old["created_at"],
+    }
+    personal = client.get(f"{BASE}/profiles/{inactive['id']}/recommendations").json()
+    assert personal == [{"book": client.get(book_path).json(), "created_at": old["created_at"]}]
+    assert personal[0]["book"]["is_owned"] is False
+    assert client.get(f"{BASE}/recommendations").json()["total_count"] == 0
+
+    assert client.patch(f"{book_path}/ownership", json={"is_owned": True}).status_code == 200
+    family_item, = client.get(f"{BASE}/recommendations").json()["items"]
+    assert family_item["recommendation_count"] == 1
+    assert family_item["latest_recommended_at"] == saved["created_at"]
+    assert client.get(f"{book_path}/recommendations", params={"include_inactive": True}).json() == included
+    assert client.delete(book_path).status_code == 204
+    assert client.delete(first_path).status_code == 204  # Cancellation remains allowed when unowned.
+    assert client.patch(f"{book_path}/ownership", json={"is_owned": True}).status_code == 200
+    assert client.get(f"{BASE}/recommendations").json()["items"] == []  # Inactive-only recommendations are excluded.
+    assert client.put(other_path).status_code == 200
+    assert client.get(f"{book_path}/recommendations", params={"include_inactive": True}).json()["recommendation_count"] == 2
+
+
+def test_recommendations_family_ranking_and_pagination(client, migrated_engine):
+    first = client.get(f"{BASE}/profiles").json()[0]["id"]
+    second = client.post(f"{BASE}/profiles", json={"name": "가족"}).json()["id"]
+    inactive = client.post(f"{BASE}/profiles", json={"name": "비활성"}).json()["id"]
+    family = f"{BASE}/recommendations"
+    assert client.get(family).json() == {"page": 1, "page_size": 20, "total_count": 0, "items": []}
+    popular, newer_a, newer_b, older, inactive_only, unowned = [
+        client.post(f"{BASE}/books", json={"title": name}).json()["id"]
+        for name in ("인기", "동일 시각 A", "동일 시각 B", "오래된", "비활성만", "미소장")
+    ]
+    recommendations = [
+        (first, popular, 1), (second, popular, 2),
+        (first, newer_a, 4), (second, newer_b, 4), (first, older, 3),
+        (inactive, older, 6), (inactive, inactive_only, 6), (second, unowned, 7),
+    ]
+    for profile_id, book_id, _ in recommendations:
+        assert client.put(f"{BASE}/profiles/{profile_id}/recommendations/{book_id}").status_code == 200
+    with migrated_engine.begin() as connection:
+        for profile_id, book_id, hour in recommendations:
+            connection.execute(text(
+                "UPDATE bookmanager_book_recommendations SET created_at = CAST(:created_at AS timestamptz) "
+                "WHERE profile_id = :profile_id AND book_id = :book_id"
+            ), {"profile_id": profile_id, "book_id": book_id, "created_at": f"2026-12-23T{hour:02}:00:00Z"})
+    assert client.delete(f"{BASE}/profiles/{inactive}").status_code == 204
+    assert client.delete(f"{BASE}/books/{unowned}").status_code == 204
+
+    page1 = client.get(family, params={"page": 1, "page_size": 2}).json()
+    page2 = client.get(family, params={"page": 2, "page_size": 2}).json()
+    assert (page1["page"], page2["page"], page1["page_size"], page2["page_size"]) == (1, 2, 2, 2)
+    assert page1["total_count"] == page2["total_count"] == 4
+    items = page1["items"] + page2["items"]
+    assert [item["book"]["id"] for item in items] == [popular, newer_a, newer_b, older]
+    assert [item["recommendation_count"] for item in items] == [2, 1, 1, 1]
+    assert [item["latest_recommended_at"] for item in items] == [
+        "2026-12-23T02:00:00Z", "2026-12-23T04:00:00Z", "2026-12-23T04:00:00Z", "2026-12-23T03:00:00Z",
+    ]
+    for item in items:
+        book_id = item["book"]["id"]
+        assert item["book"] == client.get(f"{BASE}/books/{book_id}").json()
+        assert item["recommended_by"] == client.get(f"{BASE}/books/{book_id}/recommendations").json()["items"]
+    assert client.get(family, params={"page": 3, "page_size": 2}).json() == {
+        "page": 3, "page_size": 2, "total_count": 4, "items": [],
+    }
+    assert client.get(family, params={"page": 0}).status_code == 422
+    assert client.get(family, params={"page_size": 51}).status_code == 422
+
+
+def test_recommendations_permanent_book_deletion_keeps_existing_guards(client, migrated_engine):
+    first = client.get(f"{BASE}/profiles").json()[0]["id"]
+    second = client.post(f"{BASE}/profiles", json={"name": "가족"}).json()["id"]
+    book_id = client.post(f"{BASE}/books", json={"title": "삭제 대상"}).json()["id"]
+    other_book = client.post(f"{BASE}/books", json={"title": "보존 대상"}).json()["id"]
+    path = f"{BASE}/books/{book_id}"
+    for profile_id, target in ((first, book_id), (second, book_id), (first, other_book)):
+        assert client.put(f"{BASE}/profiles/{profile_id}/recommendations/{target}").status_code == 200
+    assert client.get(f"{path}/deletion-eligibility").json()["reason"] == "BOOKMANAGER_BOOK_MUST_BE_UNOWNED"
+    reading = f"{BASE}/profiles/{first}/reading-records/{book_id}"
+    assert client.patch(reading, json={"rating": 4}).status_code == 200
+    assert client.delete(path).status_code == 204
+    eligibility = client.get(f"{path}/deletion-eligibility").json()
+    params = {"confirm_book_id": book_id, "expected_unowned_at": eligibility["unowned_at"]}
+    blocked = client.delete(f"{path}/permanent", params=params)
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "BOOKMANAGER_BOOK_HAS_READING_RECORDS"
+    assert client.get(f"{path}/recommendations").json()["recommendation_count"] == 2
+    assert client.delete(reading).status_code == 204
+    assert client.delete(f"{BASE}/profiles/{second}").status_code == 204
+    assert client.get(f"{path}/deletion-eligibility").json()["can_delete"] is True
+    stale = client.delete(f"{path}/permanent", params={**params, "expected_unowned_at": "2020-01-01T00:00:00Z"})
+    assert stale.status_code == 409
+    assert client.get(f"{path}/recommendations", params={"include_inactive": True}).json()["recommendation_count"] == 2
+    assert client.delete(f"{path}/permanent", params=params).status_code == 204
+    assert client.get(f"{path}/recommendations").status_code == 404
+    with migrated_engine.connect() as connection:
+        assert connection.execute(text(
+            "SELECT profile_id, book_id FROM bookmanager_book_recommendations"
+        )).all() == [(first, other_book)]
+
+
+def test_recommendations_missing_book_or_profile_return_404(client):
+    profile_id = client.get(f"{BASE}/profiles").json()[0]["id"]
+    book_id = client.post(f"{BASE}/books", json={"title": "도서"}).json()["id"]
+    missing = 2_147_483_647
+    for target, expected in (
+        (f"{BASE}/profiles/{profile_id}/recommendations/{missing}", "Book not found"),
+        (f"{BASE}/profiles/{missing}/recommendations/{book_id}", "Profile not found"),
+    ):
+        for method in (client.put, client.delete):
+            response = method(target)
+            assert response.status_code == 404 and response.json() == {"detail": expected}
+    assert client.get(f"{BASE}/books/{missing}/recommendations").status_code == 404
+    assert client.get(f"{BASE}/profiles/{missing}/recommendations").status_code == 404
 
 
 def test_family_statistics_return_zeroes_for_empty_year(client):

@@ -10,10 +10,12 @@ from app.bookmanager.catalog_service import BookCatalogService
 from app.bookmanager.catalog_settings_router import router as catalog_settings_router
 from app.bookmanager.cover_router import router as cover_router
 from app.bookmanager.reading_service import BookReadingService
+from app.bookmanager.recommendation_service import BookRecommendationService
 from app.bookmanager.schemas import (
     BookCreate, BookDeletionEligibility, BookFamilyReadingRecordsResponse, BookIsbnCheckResponse,
-    BookOwnershipUpdate, BookResponse, BookUpdate, FamilyReadingStatisticsResponse,
-    FamilyTagReadingStatisticsResponse, Ownership, ProfileResponse, ProfileWrite,
+    BookOwnershipUpdate, BookRecommendationResponse, BookRecommendationsResponse, BookResponse, BookUpdate,
+    FamilyReadingStatisticsResponse, FamilyRecommendationsResponse, FamilyTagReadingStatisticsResponse,
+    Ownership, ProfileRecommendedBookResponse, ProfileResponse, ProfileWrite,
     ReadingRecordResponse, ReadingRecordUpdate, ReadingStatisticsResponse,
     ResourceId, SeriesCreate, SeriesResponse, TagReadingStatisticsResponse, UtcTimestamp,
 )
@@ -157,6 +159,37 @@ def update_reading_record(
 def delete_reading_record(profile_id: ResourceId, book_id: ResourceId, db: Db) -> Response:
     BookReadingService(db).delete_record(profile_id, book_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.put("/profiles/{profile_id}/recommendations/{book_id}", response_model=BookRecommendationResponse)
+def recommend_book(profile_id: ResourceId, book_id: ResourceId, db: Db) -> BookRecommendationResponse:
+    return BookRecommendationService(db).recommend(profile_id, book_id)
+
+
+@router.delete("/profiles/{profile_id}/recommendations/{book_id}", status_code=status.HTTP_204_NO_CONTENT)
+def cancel_book_recommendation(profile_id: ResourceId, book_id: ResourceId, db: Db) -> Response:
+    BookRecommendationService(db).cancel(profile_id, book_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/profiles/{profile_id}/recommendations", response_model=list[ProfileRecommendedBookResponse])
+def list_profile_recommendations(profile_id: ResourceId, db: Db) -> list[ProfileRecommendedBookResponse]:
+    return BookRecommendationService(db).list_profile_books(profile_id)
+
+
+@router.get("/books/{book_id}/recommendations", response_model=BookRecommendationsResponse)
+def list_book_recommendations(
+    book_id: ResourceId, db: Db, include_inactive: bool = False,
+) -> BookRecommendationsResponse:
+    return BookRecommendationService(db).list_book_profiles(book_id, include_inactive=include_inactive)
+
+
+@router.get("/recommendations", response_model=FamilyRecommendationsResponse)
+def list_family_recommendations(
+    db: Db, page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> FamilyRecommendationsResponse:
+    return BookRecommendationService(db).list_family_books(page=page, page_size=page_size)
 
 
 @router.get("/profiles/{profile_id}/statistics", response_model=ReadingStatisticsResponse)

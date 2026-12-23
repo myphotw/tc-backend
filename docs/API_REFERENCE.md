@@ -143,6 +143,64 @@ DELETE는 해당 프로필·도서 조합의 기록 행만 삭제하며, 활성 
   고유 도서가 아니라 활성 프로필·도서 조합 수입니다. 각 조합의 비중 1을
   현재 태그에 나누고, 태그가 없는 기록은 비중 계산에서 제외합니다.
 
+## BookManager 도서 추천
+
+기존 BookManager 인증 및 `/api/bookmanager` 접두사를 사용합니다. 추천은
+독서 기록, 읽음 상태, 평점, 서평과 독립적입니다.
+
+| 메서드 | 경로 | 계약 |
+|---|---|---|
+| PUT | `/profiles/{profile_id}/recommendations/{book_id}` | 본문 없음. `200 {profile_id, book_id, created_at}`. 반복 등록은 최초 시각 유지 |
+| DELETE | `/profiles/{profile_id}/recommendations/{book_id}` | 본문 없음. 추천이 없어도 `204` |
+| GET | `/profiles/{profile_id}/recommendations` | `[{book, created_at}]`. 미소장 도서 및 비활성 프로필의 기록도 조회 가능 |
+| GET | `/books/{book_id}/recommendations` | `{book_id, recommendation_count, items}`. `include_inactive=false` 기본 |
+| GET | `/recommendations` | 가족 추천 목록 `{page, page_size, total_count, items}` |
+
+도서별 추천 조회 응답 예시:
+
+```json
+{
+  "book_id": 125,
+  "recommendation_count": 1,
+  "items": [
+    {
+      "profile_id": 1,
+      "profile_name": "아빠",
+      "profile_is_active": true,
+      "created_at": "2026-12-23T01:00:00Z"
+    }
+  ]
+}
+```
+
+프로필명은 현재 프로필의 값을 사용합니다. 기본 도서별 조회는 활성 추천
+프로필만 ID 오름차순으로 반환하고, `recommendation_count`는 반환한 프로필
+수와 같습니다. `include_inactive=true`는 비활성 프로필의 기존 추천도 목록과
+인원수에 포함합니다. 추천이 없으면 `recommendation_count: 0, items: []`입니다.
+
+가족 목록은 활성 프로필에게 추천받은 **소장 도서만** 반환합니다. `page`는
+1 이상(기본 1), `page_size`는 1~50(기본 20)입니다. 각 `items` 원소는 다음
+필드를 포함합니다.
+
+- `book`: 기존 전체 `BookResponse` (분류 정보·표지 포함).
+- `recommendation_count`: 활성 추천 인원수.
+- `recommended_by`: 위 도서별 조회와 같은 추천 프로필 항목 배열(ID 오름차순).
+- `latest_recommended_at`: 활성 추천의 가장 최근 등록 시각(UTC).
+
+`total_count`는 추천 기록 수가 아닌 대상 고유 도서 수입니다. 추천 인원수
+내림차순, 최근 추천 시각 내림차순, 도서 ID 오름차순으로 정렬한 후 도서 단위로
+페이지를 나눕니다. 범위를 벗어난 페이지는 빈 `items`와 대상 총 도서 수를
+반환합니다. 개인 추천 목록은 추천 시각 내림차순, 도서 ID 오름차순입니다.
+
+추천 등록·취소는 활성 프로필만 가능합니다. 존재하지 않는 프로필·도서는
+`404`, 비활성 프로필의 변경 요청은 `409 BOOKMANAGER_PROFILE_INACTIVE`,
+미소장 도서 신규 추천은 `409 BOOKMANAGER_BOOK_MUST_BE_OWNED`입니다.
+미소장 전환 후 기존 추천은 유지되며 조회·취소 및 동일 추천 PUT 재전송이
+가능합니다. 소장 복귀 시 활성 프로필의 기존 추천은 가족 목록에 다시 나타납니다.
+비활성 프로필의 추천은 보존됩니다. 독서 기록 삭제와 추천 취소는 서로 영향을
+주지 않습니다. 실제 도서 영구 삭제가 허용된 경우에만 해당 도서의 추천을
+함께 삭제하며 기존 독서 기록에 의한 영구 삭제 제한은 그대로입니다.
+
 ## BookManager 공용 분류 설정
 
 공통 접두사는 `/api/bookmanager/catalog-settings`이며 기존 BookManager 인증을

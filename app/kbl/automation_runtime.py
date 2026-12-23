@@ -29,6 +29,7 @@ REQUIRED_REVISION = "20261213_0021"
 # These BookManager revisions leave the KBL schema unchanged.
 COMPATIBLE_REVISIONS = frozenset({
     REQUIRED_REVISION, "20261214_0022", "20261215_0023", "20261215_0024", "20261216_0025", "20261217_0026",
+    "20261223_0027",
 })
 HEARTBEAT_PATH = Path("/tmp/kbl-automation-health.json")
 HEARTBEAT_MAX_AGE = 240

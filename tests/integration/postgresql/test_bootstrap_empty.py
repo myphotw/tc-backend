@@ -41,6 +41,11 @@ def test_bootstrap_empty_reaches_head_with_both_schema_owners(empty_bootstrap_da
         assert inspector.has_table("common_files", schema="public")
         assert inspector.has_table("astro_equipment", schema="public")
         assert inspector.has_table("bookmanager_books", schema="public")
+        assert inspector.has_table("bookmanager_book_recommendations", schema="public")
+        assert inspector.get_pk_constraint("bookmanager_book_recommendations")["constrained_columns"] == [
+            "profile_id", "book_id",
+        ]
+        assert connection.execute(text("SELECT count(*) FROM bookmanager_book_recommendations")).scalar_one() == 0
         countries = connection.execute(text(
             "SELECT name FROM bookmanager_original_countries WHERE is_active"
         )).scalars().all()

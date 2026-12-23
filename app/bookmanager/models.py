@@ -259,3 +259,23 @@ class BookReadingRecord(Base):
     updated_at = Column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
     )
+
+
+class BookRecommendation(Base):
+    __tablename__ = "bookmanager_book_recommendations"
+    __table_args__ = (
+        Index("ix_bookmanager_book_recommendations_book", "book_id"),
+        {"info": migration_managed_schema_info()},
+    )
+
+    profile_id = Column(
+        Integer,
+        ForeignKey("bookmanager_profiles.id", name="fk_bookmanager_book_recommendations_profile", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    book_id = Column(
+        Integer,
+        ForeignKey("bookmanager_books.id", name="fk_bookmanager_book_recommendations_book", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())

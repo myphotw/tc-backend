@@ -65,7 +65,8 @@ base
   -> 20261215_0023 (BookManager ISBN, tags, and reading records)
   -> 20261215_0024 (BookManager classification catalogs)
   -> 20261216_0025 (BookManager covers and storage cleanup)
-  -> 20261217_0026 (BookManager country and KDC 6 seeds, head)
+  -> 20261217_0026 (BookManager country and KDC 6 seeds)
+  -> 20261223_0027 (BookManager profile recommendations, head)
 ```
 
 The baseline `upgrade()` and `downgrade()` are both no-ops. It does not create,
@@ -140,6 +141,16 @@ catalog advisory lock as the BookManager API. Downgrade is intentionally
 refused because the new rows may be referenced or customized; roll forward
 or use a reviewed restore instead. No network requests are made at migration
 time.
+
+`20261223_0027` adds the empty migration-owned `bookmanager_book_recommendations`
+table. It does not infer recommendations from ratings, reading records or
+reviews, and changes no existing table or row. The composite primary key
+prevents duplicate recommendations; the book FK cascades only on actual book
+deletion, and the profile FK is RESTRICT. Soft removal and profile deactivation
+preserve recommendation rows. Downgrade is refused while any recommendation
+exists. The normal guarded upgrade (including `bootstrap-empty` on a new DB)
+applies the revision; apply it before using the new endpoints. The KBL schema
+is unchanged and this revision is included in its compatibility allowlist.
 
 Native local runs default to `./BookManagerData/covers`.
 The NAS backend binds `/volume1/Server/BookManager/covers` into the container

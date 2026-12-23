@@ -290,6 +290,46 @@ class BookFamilyReadingRecordsResponse(BaseModel):
     items: list[BookFamilyReadingRecordItem]
 
 
+class BookRecommendationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    profile_id: ResourceId
+    book_id: ResourceId
+    created_at: UtcTimestamp
+
+
+class RecommendationProfileItem(BaseModel):
+    profile_id: ResourceId
+    profile_name: str
+    profile_is_active: bool
+    created_at: UtcTimestamp
+
+
+class BookRecommendationsResponse(BaseModel):
+    book_id: ResourceId
+    recommendation_count: int
+    items: list[RecommendationProfileItem]
+
+
+class ProfileRecommendedBookResponse(BaseModel):
+    book: BookResponse
+    created_at: UtcTimestamp
+
+
+class FamilyRecommendedBookResponse(BaseModel):
+    book: BookResponse
+    recommendation_count: int
+    recommended_by: list[RecommendationProfileItem]
+    latest_recommended_at: UtcTimestamp
+
+
+class FamilyRecommendationsResponse(BaseModel):
+    page: int
+    page_size: int
+    total_count: int
+    items: list[FamilyRecommendedBookResponse]
+
+
 class ReadingMonthCount(BaseModel):
     month: int
     books_read: int

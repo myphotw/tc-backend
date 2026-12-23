@@ -14,7 +14,7 @@ preserving the `common_files` node, common raw metadata/tag rows and every
 AstroJournal edge/record. A single `MemoryKeeperReset` row is appended to the
 existing `common_change_events` feed.
 
-BookManager 관리 스키마 (`20261217_0026` 기준):
+BookManager 관리 스키마 (`20261223_0027` 기준):
 
 ```mermaid
 erDiagram
@@ -22,6 +22,8 @@ erDiagram
     bookmanager_books ||--o{ bookmanager_book_tags : tags
     bookmanager_books ||--o{ bookmanager_reading_records : recorded_for
     bookmanager_profiles ||--o{ bookmanager_reading_records : writes
+    bookmanager_books ||--o{ bookmanager_book_recommendations : recommended_as
+    bookmanager_profiles ||--o{ bookmanager_book_recommendations : recommends
     bookmanager_primary_categories |o--o{ bookmanager_books : classifies
     bookmanager_original_countries |o--o{ bookmanager_books : originates
     bookmanager_kdc_classifications |o--o{ bookmanager_books : classifies
@@ -53,6 +55,11 @@ erDiagram
   An index on `book_id` supports deletion checks; `(profile_id, read_on)`
   supports statistics and year filtering. Profile deactivation or book removal
   does not delete records.
+- `bookmanager_book_recommendations`: composite PK `(profile_id, book_id)`,
+  `created_at` (timezone-aware); profile FK RESTRICT, book FK CASCADE, index
+  on `book_id`. Independent of reading records and preserved on profile
+  deactivation or book removal. Permanent deletion still checks the existing
+  reading-record restriction before the book and recommendations are deleted.
 
 ```mermaid
 erDiagram
