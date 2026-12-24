@@ -54,8 +54,10 @@ external deployment.
 | DELETE | `/profiles/{profile_id}/reading-records/{book_id}` | 해당 프로필의 독서 기록 영구 삭제. `204` |
 | GET | `/profiles/{profile_id}/statistics` | 권 수와 연도별 월 집계. 선택 쿼리 `year` |
 | GET | `/profiles/{profile_id}/statistics/tags` | 태그별 집계. 선택 쿼리 `year` |
+| GET | `/profiles/{profile_id}/statistics/overview` | 현재 소장·별점·분류 요약. 선택 쿼리 `year` |
 | GET | `/statistics/family` | 활성 프로필 전체의 읽은 권 수·고유 도서 수. 선택 쿼리 `year` |
 | GET | `/statistics/family/tags` | 활성 프로필 전체의 태그별 집계. 선택 쿼리 `year` |
+| GET | `/statistics/family/overview` | 활성 프로필 기준 현재 소장·별점·분류 요약. 선택 쿼리 `year` |
 
 등록 예: `{"title":"예제 도서","isbn":"9780306406157","tags":["SF","모험"],"series_id":7,"series_part":"main","series_volume":2}`.
 `Book` 상세·목록·시리즈 목록 응답에 `isbn`과 `tags`만 추가합니다.
@@ -142,6 +144,54 @@ DELETE는 해당 프로필·도서 조합의 기록 행만 삭제하며, 활성 
   항목 형식을 사용합니다. `tagged_books`와 항목의 `book_count`는
   고유 도서가 아니라 활성 프로필·도서 조합 수입니다. 각 조합의 비중 1을
   현재 태그에 나누고, 태그가 없는 기록은 비중 계산에서 제외합니다.
+
+### 독서 통계 요약 (overview)
+
+`GET /api/bookmanager/profiles/1/statistics/overview?year=2026` 응답 예시:
+
+```json
+{
+  "profile_id": 1,
+  "year": 2026,
+  "ownership_summary": {"owned_books": 120, "read_owned_books": 42, "unread_owned_books": 78},
+  "rating_summary": {"rated_count": 18, "average_rating": 4.3},
+  "categories": [{"id": 1, "name": "소설", "book_count": 12}],
+  "countries": [{"id": 1, "name": "대한민국", "book_count": 12}],
+  "kdc": {
+    "unclassified_book_count": 0,
+    "items": [
+      {"code": "800", "name": "문학", "parent_code": null, "direct_book_count": 2, "total_book_count": 12},
+      {"code": "810", "name": "한국문학", "parent_code": "800", "direct_book_count": 10, "total_book_count": 10}
+    ]
+  }
+}
+```
+
+`GET /api/bookmanager/statistics/family/overview`는 같은 구조에서
+`profile_id`만 제외합니다. 두 API 모두 본문 없이 선택 쿼리 `year`(1~9998)를
+받습니다. 생략하면 전체 기간을 집계하고 `year: null`을 반환합니다.
+개인 조회는 프로필이 존재하면 비활성이어도 허용하며, 미존재 프로필은 `404`입니다.
+
+- `ownership_summary`는 연도와 무관한 **현재 소장 도서** 기준입니다.
+  가족 조회는 활성 프로필 중 한 명 이상이 읽은 도서를 읽음으로 한 번만 셉니다.
+  읽음 기록이 없으면 안 읽음에 포함됩니다. 안 읽음 수는 소장 수에서 읽음 수를 뺀 값입니다.
+- 별점·카테고리·국가·KDC는 `is_read=true`인 기록을 `read_on` 기준으로
+  집계합니다. 미소장 도서와 비활성 기준정보에 연결된 기록을 포함하며, 가족
+  조회에서는 활성 프로필·도서 조합별로 집계합니다. 별점 `null`은 평균에서
+  제외하고, 평가가 없으면 `rated_count: 0, average_rating: null`입니다.
+  평균은 특정 자릿수로 고정하지 않은 JSON 숫자입니다.
+- 카테고리·국가는 현재 마스터 ID와 이름을 사용합니다. 미지정은
+  `{id: null, name: null, book_count: N}`입니다. 연결 ID 없이 기존
+  카테고리 문자열만 남아 있으면 `id: null`과 해당 문자열로 별도 집계합니다.
+  건수 내림차순, 이름 오름차순(미지정은 동률에서 뒤), ID 오름차순입니다.
+- KDC 코드는 앞자리 0을 포함한 문자열입니다. 직접 지정 기록이 있는 코드와
+  그 조상만 코드 오름차순으로 반환합니다. `parent_code`로 계층을 구성할 수
+  있습니다. `direct_book_count`는 해당 코드 직접 지정 수,
+  `total_book_count`는 직접 지정 수와 모든 하위 코드의 합입니다.
+  각 행의 합계를 전체 도서 수로 다시 합산하지 마세요. 부모 합계에 자식이 이미
+  포함됩니다. 미지정은 `unclassified_book_count`로 반환합니다.
+
+기존 개인·가족 독서량 및 태그 통계는 변경하지 않습니다.
 
 ## BookManager 도서 추천
 

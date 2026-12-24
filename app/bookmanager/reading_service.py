@@ -7,16 +7,19 @@ from fractions import Fraction
 from itertools import groupby
 
 from fastapi import HTTPException
-from sqlalchemy import and_, extract, false, func, null, select
+from sqlalchemy import and_, case, extract, false, func, null, select
 from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 
-from app.bookmanager.models import Book, BookReadingRecord, BookTag, Profile
+from app.bookmanager.models import (
+    Book, BookReadingRecord, BookTag, KdcClassification, OriginalCountry, PrimaryCategory, Profile,
+)
 from app.bookmanager.schemas import (
     BookFamilyReadingRecordItem, BookFamilyReadingRecordsResponse,
-    FamilyReadingMonthCount, FamilyReadingStatisticsResponse, FamilyTagReadingStatisticsResponse,
-    ReadingMonthCount, ReadingRecordResponse, ReadingRecordUpdate,
-    ReadingStatisticsResponse, TagReadingCount, TagReadingStatisticsResponse,
+    FamilyReadingMonthCount, FamilyReadingOverviewResponse, FamilyReadingStatisticsResponse,
+    FamilyTagReadingStatisticsResponse, ProfileReadingOverviewResponse, ReadingClassificationCount,
+    ReadingKdcCount, ReadingKdcSummary, ReadingMonthCount, ReadingOwnershipSummary, ReadingRatingSummary,
+    ReadingRecordResponse, ReadingRecordUpdate, ReadingStatisticsResponse, TagReadingCount, TagReadingStatisticsResponse,
 )
 
 
@@ -195,6 +198,131 @@ class BookReadingService:
         )
         tagged_books, items = self._aggregate_tags(self.db.execute(query))
         return FamilyTagReadingStatisticsResponse(year=year, tagged_books=tagged_books, items=items)
+
+    def profile_overview(self, profile_id: int, year: int | None) -> ProfileReadingOverviewResponse:
+        self._get_profile(profile_id)
+        summary = self._overview(year, profile_id=profile_id)
+        return ProfileReadingOverviewResponse(profile_id=profile_id, **summary.model_dump())
+
+    def family_overview(self, year: int | None) -> FamilyReadingOverviewResponse:
+        return self._overview(year, profile_id=None)
+
+    def _overview(self, year: int | None, *, profile_id: int | None) -> FamilyReadingOverviewResponse:
+        # EXISTS counts an owned book once, even if multiple family members read it.
+        read_owned = (
+            self._overview_reads(None, profile_id)
+            .where(BookReadingRecord.book_id == Book.id)
+            .correlate(Book)
+            .exists()
+        )
+        owned, read = self.db.execute(
+            select(func.count(), func.count().filter(read_owned)).select_from(Book)
+            .where(Book.unowned_at.is_(None))
+        ).one()
+
+        reads = self._overview_reads(year, profile_id).subquery()
+        # IDs and master names are authoritative; keep text-only legacy categories
+        # distinct from genuinely unclassified books without inferring a master ID.
+        legacy_category = case((Book.primary_category_id.is_(None), Book.primary_category)).label("legacy_category")
+        classification = (
+            Book.primary_category_id, PrimaryCategory.name.label("category_name"), legacy_category,
+            Book.original_country_id, OriginalCountry.name.label("country_name"), Book.kdc_code,
+        )
+        rows = self.db.execute(
+            select(
+                *classification,
+                func.count().label("book_count"),
+                func.count(reads.c.rating).label("rated_count"),
+                func.sum(reads.c.rating).label("rating_sum"),
+            )
+            .select_from(reads)
+            .join(Book, Book.id == reads.c.book_id)
+            .outerjoin(PrimaryCategory, PrimaryCategory.id == Book.primary_category_id)
+            .outerjoin(OriginalCountry, OriginalCountry.id == Book.original_country_id)
+            .group_by(*classification)
+        )
+        categories: Counter[int | str | None] = Counter()
+        category_names: dict[int | str | None, str] = {}
+        countries: Counter[int | str | None] = Counter()
+        country_names: dict[int | str | None, str] = {}
+        kdc_direct: Counter[str] = Counter()
+        unclassified_kdc_count = rated_count = rating_sum = 0
+        for row in rows:
+            category_key = row.primary_category_id
+            category_name = row.category_name
+            if category_key is None and (legacy_name := (row.legacy_category or "").strip()):
+                category_key = legacy_name.casefold()
+                category_name = legacy_name
+            categories[category_key] += row.book_count
+            if category_name is not None:
+                category_names[category_key] = min(category_names.get(category_key, category_name), category_name)
+
+            countries[row.original_country_id] += row.book_count
+            if row.country_name is not None:
+                country_names[row.original_country_id] = row.country_name
+            if row.kdc_code is None:
+                unclassified_kdc_count += row.book_count
+            else:
+                kdc_direct[row.kdc_code] += row.book_count
+            rated_count += row.rated_count
+            rating_sum += row.rating_sum or 0
+
+        return FamilyReadingOverviewResponse(
+            year=year,
+            ownership_summary=ReadingOwnershipSummary(
+                owned_books=owned, read_owned_books=read, unread_owned_books=owned - read,
+            ),
+            rating_summary=ReadingRatingSummary(
+                rated_count=rated_count, average_rating=rating_sum / rated_count if rated_count else None,
+            ),
+            categories=self._classification_counts(categories, category_names),
+            countries=self._classification_counts(countries, country_names),
+            kdc=ReadingKdcSummary(unclassified_book_count=unclassified_kdc_count, items=self._kdc_counts(kdc_direct)),
+        )
+
+    def _overview_reads(self, year: int | None, profile_id: int | None):
+        if profile_id is None:
+            return self._active_family_reads(year).add_columns(BookReadingRecord.rating)
+        return select(BookReadingRecord.book_id, BookReadingRecord.rating).where(
+            BookReadingRecord.profile_id == profile_id, *self._read_filters(year),
+        )
+
+    @staticmethod
+    def _classification_counts(
+        counts: Counter[int | str | None], names: dict[int | str | None, str],
+    ) -> list[ReadingClassificationCount]:
+        items = [
+            ReadingClassificationCount(
+                id=key if isinstance(key, int) else None, name=names.get(key), book_count=count,
+            )
+            for key, count in counts.items()
+        ]
+        return sorted(items, key=lambda item: (-item.book_count, item.name is None, item.name or "", item.id or 0))
+
+    def _kdc_counts(self, direct: Counter[str]) -> list[ReadingKdcCount]:
+        if not direct:
+            return []
+        nodes = {
+            row.code: row for row in self.db.execute(
+                select(KdcClassification.code, KdcClassification.name, KdcClassification.parent_code)
+            )
+        }
+        totals: Counter[str] = Counter()
+        for code, count in direct.items():
+            visited = set()
+            node = nodes.get(code)
+            # A direct bucket contributes once to each ancestor, regardless of depth.
+            while node is not None and node.code not in visited:
+                visited.add(node.code)
+                totals[node.code] += count
+                node = nodes.get(node.parent_code)
+        return [
+            ReadingKdcCount(
+                code=code, name=nodes[code].name, parent_code=nodes[code].parent_code,
+                direct_book_count=direct[code], total_book_count=totals[code],
+            )
+            for code in sorted(totals)
+        ]
 
     def _active_family_reads(self, year: int | None):
         return (

@@ -14,8 +14,9 @@ from app.bookmanager.recommendation_service import BookRecommendationService
 from app.bookmanager.schemas import (
     BookCreate, BookDeletionEligibility, BookFamilyReadingRecordsResponse, BookIsbnCheckResponse,
     BookOwnershipUpdate, BookRecommendationResponse, BookRecommendationsResponse, BookResponse, BookUpdate,
-    FamilyReadingStatisticsResponse, FamilyRecommendationsResponse, FamilyTagReadingStatisticsResponse,
-    Ownership, ProfileRecommendedBookResponse, ProfileResponse, ProfileWrite,
+    FamilyReadingOverviewResponse, FamilyReadingStatisticsResponse, FamilyRecommendationsResponse,
+    FamilyTagReadingStatisticsResponse, Ownership, ProfileReadingOverviewResponse,
+    ProfileRecommendedBookResponse, ProfileResponse, ProfileWrite,
     ReadingRecordResponse, ReadingRecordUpdate, ReadingStatisticsResponse,
     ResourceId, SeriesCreate, SeriesResponse, TagReadingStatisticsResponse, UtcTimestamp,
 )
@@ -206,6 +207,13 @@ def tag_reading_statistics(
     return BookReadingService(db).tag_statistics(profile_id, year)
 
 
+@router.get("/profiles/{profile_id}/statistics/overview", response_model=ProfileReadingOverviewResponse)
+def profile_reading_overview(
+    profile_id: ResourceId, db: Db, year: StatsYear = None,
+) -> ProfileReadingOverviewResponse:
+    return BookReadingService(db).profile_overview(profile_id, year)
+
+
 @router.get("/statistics/family", response_model=FamilyReadingStatisticsResponse)
 def family_reading_statistics(db: Db, year: StatsYear = None) -> FamilyReadingStatisticsResponse:
     return BookReadingService(db).family_statistics(year)
@@ -214,3 +222,8 @@ def family_reading_statistics(db: Db, year: StatsYear = None) -> FamilyReadingSt
 @router.get("/statistics/family/tags", response_model=FamilyTagReadingStatisticsResponse)
 def family_tag_reading_statistics(db: Db, year: StatsYear = None) -> FamilyTagReadingStatisticsResponse:
     return BookReadingService(db).family_tag_statistics(year)
+
+
+@router.get("/statistics/family/overview", response_model=FamilyReadingOverviewResponse)
+def family_reading_overview(db: Db, year: StatsYear = None) -> FamilyReadingOverviewResponse:
+    return BookReadingService(db).family_overview(year)

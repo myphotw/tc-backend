@@ -371,3 +371,46 @@ class FamilyTagReadingStatisticsResponse(BaseModel):
     year: int | None
     tagged_books: int
     items: list[TagReadingCount]
+
+
+class ReadingOwnershipSummary(BaseModel):
+    owned_books: int
+    read_owned_books: int
+    unread_owned_books: int
+
+
+class ReadingRatingSummary(BaseModel):
+    rated_count: int
+    average_rating: float | None
+
+
+class ReadingClassificationCount(BaseModel):
+    id: ResourceId | None
+    name: str | None
+    book_count: int
+
+
+class ReadingKdcCount(BaseModel):
+    code: KdcCode
+    name: str
+    parent_code: KdcCode | None
+    direct_book_count: int
+    total_book_count: int
+
+
+class ReadingKdcSummary(BaseModel):
+    unclassified_book_count: int
+    items: list[ReadingKdcCount]
+
+
+class FamilyReadingOverviewResponse(BaseModel):
+    year: int | None
+    ownership_summary: ReadingOwnershipSummary
+    rating_summary: ReadingRatingSummary
+    categories: list[ReadingClassificationCount]
+    countries: list[ReadingClassificationCount]
+    kdc: ReadingKdcSummary
+
+
+class ProfileReadingOverviewResponse(FamilyReadingOverviewResponse):
+    profile_id: ResourceId

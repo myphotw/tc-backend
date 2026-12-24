@@ -935,6 +935,202 @@ def test_family_statistics_count_active_profile_reads_and_distinct_books(client,
     assert client.get(f"{path}/tags", params={"year": 2026}).json()["tagged_books"] == 3
 
 
+def test_reading_overview_scopes_ownership_and_period_aggregates_independently(client, migrated_engine):
+    first = client.get(f"{BASE}/profiles").json()[0]["id"]
+    second = client.post(f"{BASE}/profiles", json={"name": "가족"}).json()["id"]
+    inactive = client.post(f"{BASE}/profiles", json={"name": "이전 가족"}).json()["id"]
+    settings_path = f"{BASE}/catalog-settings"
+    fiction = client.post(f"{settings_path}/categories", json={"name": "소설"}).json()["id"]
+    history = client.post(f"{settings_path}/categories", json={"name": "역사"}).json()["id"]
+    country_ids = {row["name"]: row["id"] for row in client.get(f"{settings_path}/countries").json()}
+    korea, japan = country_ids["대한민국"], country_ids["일본"]
+
+    def create(title, **fields):
+        response = client.post(f"{BASE}/books", json={"title": title, **fields})
+        assert response.status_code == 201
+        return response.json()["id"]
+
+    direct = create("직접 지정", primary_category_id=fiction, original_country_id=korea, kdc_code="800",
+                    tags=["SF", "모험"])
+    shared = create("공유 도서", primary_category_id=fiction, original_country_id=korea, kdc_code="813", tags=["SF"])
+    removed = create("미소장 도서", primary_category_id=history, original_country_id=japan, kdc_code="820")
+    inactive_only = create("비활성 프로필만 읽은 도서")
+    no_class = create("미지정 도서")
+    following_year = create("다음 해 도서", kdc_code="005")
+    unread = create("안 읽음으로 저장한 도서")
+    create("독서 기록 없는 신규 도서")
+
+    updates = [
+        (first, direct, "2025-12-31", 5, True),
+        (second, direct, "2026-01-01", 3, True),
+        (first, shared, "2026-01-01", 5, True),
+        (second, shared, "2026-12-31", 1, True),
+        (first, removed, "2026-12-31", 4, True),
+        (inactive, inactive_only, "2026-06-01", 2, True),
+        (first, no_class, "2026-07-01", None, True),
+        (first, following_year, "2027-01-01", 2, True),
+        (first, unread, "2026-07-02", 1, False),
+    ]
+    for profile_id, book_id, read_on, rating, is_read in updates:
+        assert client.patch(f"{BASE}/profiles/{profile_id}/reading-records/{book_id}", json={
+            "is_read": is_read, "read_on": read_on, "rating": rating,
+        }).status_code == 200
+    assert client.delete(f"{BASE}/profiles/{inactive}").status_code == 204
+    assert client.delete(f"{BASE}/books/{removed}").status_code == 204
+    for path in (f"categories/{fiction}", f"countries/{korea}", "kdc/800"):
+        assert client.patch(f"{settings_path}/{path}", json={"is_active": False}).status_code == 200
+
+    personal_path = f"{BASE}/profiles/{first}/statistics"
+    family_path = f"{BASE}/statistics/family"
+    params = {"year": 2026}
+    personal = client.get(f"{personal_path}/overview", params=params)
+    assert personal.status_code == 200
+    assert personal.json()["profile_id"] == first
+    assert personal.json()["rating_summary"] == {"rated_count": 2, "average_rating": 4.5}
+    owned = {"owned_books": 7, "read_owned_books": 4, "unread_owned_books": 3}
+    assert personal.json()["ownership_summary"] == owned
+    assert personal.json()["kdc"]["unclassified_book_count"] == 1
+    assert personal.json()["kdc"]["items"][0] == {
+        "code": "800", "name": "문학", "parent_code": None, "direct_book_count": 0, "total_book_count": 2,
+    }
+
+    family = client.get(f"{family_path}/overview", params=params)
+    assert family.status_code == 200
+    assert family.json() == {
+        "year": 2026,
+        "ownership_summary": owned,
+        "rating_summary": {"rated_count": 4, "average_rating": 3.25},
+        "categories": [
+            {"id": fiction, "name": "소설", "book_count": 3},
+            {"id": history, "name": "역사", "book_count": 1},
+            {"id": None, "name": None, "book_count": 1},
+        ],
+        "countries": [
+            {"id": korea, "name": "대한민국", "book_count": 3},
+            {"id": japan, "name": "일본", "book_count": 1},
+            {"id": None, "name": None, "book_count": 1},
+        ],
+        "kdc": {
+            "unclassified_book_count": 1,
+            "items": [
+                {"code": "800", "name": "문학", "parent_code": None, "direct_book_count": 1, "total_book_count": 4},
+                {"code": "810", "name": "한국문학", "parent_code": "800", "direct_book_count": 0, "total_book_count": 2},
+                {"code": "813", "name": "소 설", "parent_code": "810", "direct_book_count": 2, "total_book_count": 2},
+                {"code": "820", "name": "중국문학", "parent_code": "800", "direct_book_count": 1, "total_book_count": 1},
+            ],
+        },
+    }
+    all_time = client.get(f"{family_path}/overview").json()
+    assert all_time["year"] is None and all_time["ownership_summary"] == owned
+    assert all_time["rating_summary"] == {"rated_count": 6, "average_rating": pytest.approx(20 / 6)}
+    kdc_by_code = {item["code"]: item for item in all_time["kdc"]["items"]}
+    assert kdc_by_code["005"]["parent_code"] == "000" and kdc_by_code["005"]["direct_book_count"] == 1
+    assert kdc_by_code["000"]["direct_book_count"] == 0 and kdc_by_code["000"]["total_book_count"] == 1
+
+    previous = client.get(f"{personal_path}/overview", params={"year": 2025}).json()
+    assert previous["ownership_summary"] == owned
+    assert previous["rating_summary"] == {"rated_count": 1, "average_rating": 5.0}
+    former = client.get(f"{BASE}/profiles/{inactive}/statistics/overview", params=params).json()
+    assert former["profile_id"] == inactive
+    assert former["ownership_summary"] == {"owned_books": 7, "read_owned_books": 1, "unread_owned_books": 6}
+    assert former["rating_summary"] == {"rated_count": 1, "average_rating": 2.0}
+
+    original_personal = client.get(personal_path, params=params).json()
+    assert original_personal == {
+        "profile_id": first, "year": 2026, "books_read": 3,
+        "by_month": [{"month": month, "books_read": int(month in (1, 7, 12))} for month in range(1, 13)],
+    }
+    original_family = client.get(family_path, params=params).json()
+    assert original_family == {
+        "year": 2026, "books_read": 5, "unique_books_read": 4,
+        "by_month": [
+            {
+                "month": month, "books_read": {1: 2, 7: 1, 12: 2}.get(month, 0),
+                "unique_books_read": {1: 2, 7: 1, 12: 2}.get(month, 0),
+            }
+            for month in range(1, 13)
+        ],
+    }
+    assert client.get(f"{personal_path}/tags", params=params).json() == {
+        "profile_id": first, "year": 2026, "tagged_books": 1,
+        "items": [{"tag": "SF", "book_count": 1, "weighted_books": 1.0, "percent_tenths": 1000}],
+    }
+    assert client.get(f"{family_path}/tags", params=params).json() == {
+        "year": 2026, "tagged_books": 3,
+        "items": [
+            {"tag": "SF", "book_count": 3, "weighted_books": 2.5, "percent_tenths": 833},
+            {"tag": "모험", "book_count": 1, "weighted_books": 0.5, "percent_tenths": 167},
+        ],
+    }
+
+    statements = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement.lstrip().split()[0].upper())
+
+    event.listen(migrated_engine, "before_cursor_execute", capture)
+    try:
+        assert client.get(f"{family_path}/overview", params=params).json() == family.json()
+    finally:
+        event.remove(migrated_engine, "before_cursor_execute", capture)
+    # Ignore the fixture's SET TIME ZONE. Queries are bounded independently of
+    # the number of reading records and KDC nodes and perform no writes.
+    assert statements.count("SELECT") == 3
+    assert set(statements) <= {"SELECT", "SET"}
+
+
+def test_reading_overview_empty_unrated_and_legacy_classification(client, migrated_engine):
+    profile_id = client.get(f"{BASE}/profiles").json()[0]["id"]
+    personal_path = f"{BASE}/profiles/{profile_id}/statistics/overview"
+    family_path = f"{BASE}/statistics/family/overview"
+    empty = {
+        "year": None,
+        "ownership_summary": {"owned_books": 0, "read_owned_books": 0, "unread_owned_books": 0},
+        "rating_summary": {"rated_count": 0, "average_rating": None},
+        "categories": [], "countries": [], "kdc": {"unclassified_book_count": 0, "items": []},
+    }
+    assert client.get(family_path).json() == empty
+    assert client.get(personal_path).json() == {**empty, "profile_id": profile_id}
+    missing = client.get(f"{BASE}/profiles/2147483647/statistics/overview")
+    assert missing.status_code == 404 and missing.json() == {"detail": "Profile not found"}
+    for path in (personal_path, family_path):
+        for year in (0, 9999):
+            assert client.get(path, params={"year": year}).status_code == 422
+        for year in (1, 9998):
+            assert client.get(path, params={"year": year}).status_code == 200
+
+    legacy_book, blank_book, unrecorded_book = [
+        client.post(f"{BASE}/books", json={"title": title}).json()["id"]
+        for title in ("기존 도서", "미분류 도서", "신규 도서")
+    ]
+    with migrated_engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE bookmanager_books SET primary_category = '  Legacy  ' WHERE id = :book_id"
+        ), {"book_id": legacy_book})
+    assert client.get(personal_path).json()["ownership_summary"] == {
+        "owned_books": 3, "read_owned_books": 0, "unread_owned_books": 3,
+    }
+    for book_id in (legacy_book, blank_book):
+        assert client.patch(f"{BASE}/profiles/{profile_id}/reading-records/{book_id}", json={
+            "is_read": True, "read_on": "2026-04-12",
+        }).status_code == 200
+
+    read = client.get(personal_path).json()
+    assert read["ownership_summary"] == {"owned_books": 3, "read_owned_books": 2, "unread_owned_books": 1}
+    assert read["rating_summary"] == empty["rating_summary"]
+    assert read["categories"] == [
+        {"id": None, "name": "Legacy", "book_count": 1},
+        {"id": None, "name": None, "book_count": 1},
+    ]
+    assert read["countries"] == [{"id": None, "name": None, "book_count": 2}]
+    assert read["kdc"] == {"unclassified_book_count": 2, "items": []}
+    assert client.get(family_path, params={"year": 2025}).json() == {
+        **empty, "year": 2025, "ownership_summary": read["ownership_summary"],
+    }
+    assert client.get(f"{BASE}/profiles/{profile_id}/reading-records/{unrecorded_book}").json()["created_at"] is None
+    assert len(client.get(f"{BASE}/profiles/{profile_id}/reading-records").json()) == 2
+
+
 def test_recommendations_are_idempotent_and_independent_of_reading_records(client):
     first = client.get(f"{BASE}/profiles").json()[0]
     second = client.post(f"{BASE}/profiles", json={"name": "가족"}).json()
